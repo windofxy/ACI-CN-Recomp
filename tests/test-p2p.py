@@ -82,6 +82,7 @@ try:
         assert (base/f'p2p-{role}'/'rpcn-trust'/f'{endpoint}.sha256').read_bytes()==fingerprint
     for output in ((base/'p2p-host.log').read_text(),log.read_text()):
         assert 'RPCN UDP mapping confirmed' in output and 'duplex UDP passed' in output
+        assert 'pre-join search exchange passed' in output
         assert 'duplex stream passed' in output
         print(output)
 finally:

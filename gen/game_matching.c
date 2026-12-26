@@ -1094,6 +1094,7 @@ int game_matching_poll(MatchingEvent* event)
             if (req->command == CREATE_ROOM || req->command == JOIN_ROOM) {
                 uint32_t at = PPU_LW(req->data.bytes, 0);
                 context.room = PPU_LD(req->data.bytes, at + 16);
+                if (req->command == CREATE_ROOM && context.room) p2p_host_room();
                 fprintf(stderr, "[NP2] %s room %llu (%u members).\n",
                         req->command == JOIN_ROOM ? "Joined" : "Created",
                         (unsigned long long)context.room, PPU_LW(req->data.bytes, at + 40));

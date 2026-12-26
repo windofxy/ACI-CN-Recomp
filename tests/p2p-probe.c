@@ -85,6 +85,33 @@ static unsigned probe_owner(unsigned owner)
     return id;
 }
 
+// ACI requires a game datagram exchange before it displays an RPCN result.
+static void search_exchange(int host)
+{
+    int fd=net("socket",2,6,0,0,0,0);
+    assert(fd>=0);
+    PPU_STH(guest,0xa02,3658);
+    PPU_STH(guest,0xa08,10000);
+    assert(!net("bind",fd,0xa00,16,0,0,0));
+    if (!host) {
+        PPU_STW(guest,0xa04,0x7f000002);
+        assert(net("sendto",fd,0xb00,4,0,0xa00,16)==4);
+        assert(net("sendto",fd,0xb00,88,0,0xa00,16)==88);
+    }
+    PPU_STW(guest,0xa20,1u<<fd);
+    PPU_STD(guest,0xa30,10);
+    assert(net("socketselect",fd+1,0xa20,0,0,0xa30,0)==1);
+    PPU_STW(guest,0xa40,16);
+    assert(net("recvfrom",fd,0xb00,128,0x80,0xa00,0xa40)==(host ? 88 : 12));
+    assert(PPU_LH(guest,0xa08)==10000);
+    if (host) {
+        assert(net("sendto",fd,0xb00,12,0,0xa00,16)==12);
+        assert(net("sendto",fd,0xb00,12,0,0xa00,16)==-1);
+    }
+    assert(!net("socketclose",fd,0,0,0,0,0));
+    puts("pre-join search exchange passed");
+}
+
 static void exchange(uint64_t room, int host, int fd)
 {
     MatchingEvent e = event(0x5102);
@@ -234,6 +261,7 @@ int main(int argc, char** argv)
         room=PPU_LD(guest,internal+16);
         assert(room && PPU_LW(guest,internal+40)==1 && PPU_LW(guest,internal+44));
         printf("host ready %llu\n",(unsigned long long)room);
+        search_exchange(1);
         assert(event(0x1101).room==room);
         unsigned joined=PPU_LW(guest,0x1000);
         assert(joined && PPU_LH(guest,joined+56));
@@ -262,6 +290,7 @@ int main(int argc, char** argv)
         assert(PPU_LW(guest,0x1008)==1);
         unsigned external=PPU_LW(guest,0x100c);
         unsigned conn=probe_owner(PPU_LW(guest,external+48));
+        search_exchange(0);
         room=PPU_LD(guest,external+24);
         assert(room && PPU_LH(guest,external+38)==1);
         assert(PPU_LW(guest,external+68)==1);

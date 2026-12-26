@@ -12,6 +12,7 @@ void p2p_start(uintptr_t tcp, uint64_t user, const char* npid);
 void p2p_stop(void);
 void p2p_tick(void);
 void p2p_reset(void);
+void p2p_host_room(void);
 void p2p_join(uint16_t id, const char* npid, const uint8_t ip[4], uint16_t port);
 void p2p_leave(uint16_t id);
 int p2p_event(uint16_t* member, uint32_t* error);

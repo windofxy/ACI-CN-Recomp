@@ -143,8 +143,43 @@ static void signal_peer(Peer* p, uint32_t cmd, uint64_t sent, uint64_t received)
     transmit(msg, sizeof(msg), endpoint(p->info.ip, p->info.port));
 }
 
+// A searcher has no Matching2 member ID. Keep the confirmed return
+// address separate from room peers so it cannot open a lobby stream.
+enum { SEARCH_PORT = 10000, SEARCH_BYTES = 88 };
+typedef struct {
+    uint32_t ip;
+    uint16_t port;
+    uint64_t challenge, expires;
+    int confirmed, reply;
+} SearchRoute;
+static SearchRoute searches[MAX_PEERS];
+static int hosting;
+
+void p2p_host_room(void)
+{
+    AcquireSRWLockExclusive(&guard);
+    hosting = 1;
+    ReleaseSRWLockExclusive(&guard);
+}
+
+static SearchRoute* search_route(uint32_t ip, uint16_t port, uint64_t now, int create)
+{
+    if (!hosting) return NULL;
+    SearchRoute* slot = NULL;
+    for (unsigned i = 0; i < MAX_PEERS; ++i) {
+        SearchRoute* r = &searches[i];
+        if (now >= r->expires) slot = r;
+        else if (r->ip == ip && r->port == port) return r;
+    }
+    if (!create || !slot) return NULL;
+    *slot = (SearchRoute){.ip=ip, .port=port, .expires=now+15000};
+    return slot;
+}
+
 static void reset_room(int all)
 {
+    hosting = 0;
+    memset(searches, 0, sizeof searches);
     for (unsigned i = 0; i < MAX_PEERS; i++) {
         Peer* p = &peers[i];
         p->id = p->changed = 0;
@@ -327,7 +362,7 @@ static void disconnected(Peer* p, uint32_t error)
     p->changed = 1;
 }
 
-static void receive_signal(Peer* p, uint64_t now)
+static void receive_signal(Peer* p, uint64_t now, SearchRoute* route)
 {
     uint64_t sent, received, stamp = micros();
     uint32_t cmd;
@@ -341,6 +376,7 @@ static void receive_signal(Peer* p, uint64_t now)
             p->remote = 1;
             notify(p, p->activated ? 12 : 10, 0);
         }
+        if (route) route->challenge = stamp;
         signal_peer(p, ACK, sent, stamp);
         break;
     case ACK:
@@ -364,7 +400,12 @@ static void receive_signal(Peer* p, uint64_t now)
         }
         break;
     case PING: signal_peer(p, PONG, sent, 0); break;
-    case CONFIRM: break;
+    case CONFIRM:
+        if (route && received && received == route->challenge) {
+            route->confirmed = 1;
+            route->challenge = 0;
+        }
+        break;
     case FINISH:
         signal_peer(p, FINISH_ACK, 0, 0);
         disconnected(p, 0x8002a810);
@@ -519,43 +560,56 @@ static void incoming(int len, struct sockaddr_in from, uint64_t now)
         if (p && p->info.status && p->info.ip == from.sin_addr.s_addr &&
             (p->info.port == from_port || (p->info.status == 1 && from_port))) {
             if (p->info.port != from_port) p->info.port = from_port;
-            receive_signal(p, now);
+            receive_signal(p, now, NULL);
         } else if (sig.id) {
-            // A searching client has no room membership yet. Answer its probe
-            // without allocating a slot or authorizing game datagrams.
+            // Verify the echoed SIGN timestamp before accepting search data.
             uint32_t cmd;
             memcpy(&cmd, buffer+27, 4);
-            if (cmd == CONNECT_PEER || cmd == PING || cmd == FINISH) {
+            if (cmd == CONNECT_PEER || cmd == CONFIRM || cmd == PING || cmd == FINISH) {
                 Peer probe = {0};
                 probe.info.ip = from.sin_addr.s_addr;
                 probe.info.port = ntohs(from.sin_port);
-                receive_signal(&probe, now);
+                SearchRoute* r = search_route(probe.info.ip, probe.info.port, now, cmd == CONNECT_PEER);
+                receive_signal(&probe, now, r);
+                if (r && cmd == FINISH) *r = (SearchRoute){0};
+                else if (r && r->confirmed) r->expires = now + 15000;
             }
         }
         return;
     }
+    if (len < 6 || buffer[5]) return;
+    Peer* p = NULL;
     for (unsigned i = 0; i < MAX_PEERS; i++) {
-        Peer* p = &peers[i];
-        if (!p->info.status || from.sin_addr.s_addr != p->info.ip ||
-            ntohs(from.sin_port) != p->info.port) continue;
-        if ((!p->id && !p->activated) || p->info.status != 2 || len < 6 || buffer[5]) return;
-        if (buffer[4] == 2) { stream_input(len,from,dst,now); return; }
-        if (buffer[4] != 1) return;
-        Channel* c = bound(dst);
-        memcpy(&src, buffer + 2, 2);
-        if (!c || !src || c->count >= 64) return;
+        Peer* candidate = &peers[i];
+        if (candidate->info.status == 2 && (candidate->id || candidate->activated) &&
+            from.sin_addr.s_addr == candidate->info.ip && ntohs(from.sin_port) == candidate->info.port) {
+            p = candidate;
+            break;
+        }
+    }
+    if (p && buffer[4] == 2) { stream_input(len,from,dst,now); return; }
+    if (buffer[4] != 1) return;
+    Channel* c = bound(dst);
+    memcpy(&src, buffer + 2, 2);
+    if (!c || !src || c->count >= 64) return;
+    if (!p) {
+        if (dst != SEARCH_PORT || src != SEARCH_PORT || len != SEARCH_BYTES + 6) return;
+        SearchRoute* r = search_route(from.sin_addr.s_addr, ntohs(from.sin_port), now, 0);
+        if (!r || !r->confirmed) return;
+        if (!r->reply) fprintf(stderr, "[SIGN] Host received search probe on vport %u.\n", dst);
+        r->reply = 1;
+    } else {
         if (!p->id && !p->got_probe++) fprintf(stderr, "[SIGN] Search RX %d bytes vport %u -> %u.\n", len-6, src, dst);
         if (p->id && p->got_probe++ < 12) fprintf(stderr,"[P2P] RX %d bytes %u -> %u\n",len-6,src,dst);
-        Packet* data = malloc(sizeof(Packet) + len - 6);
-        if (!data) return;
-        *data = (Packet){.from = from, .source = src, .length = (uint16_t)(len - 6)};
-        memcpy(data->bytes, buffer + 6, len - 6);
-        if (c->tail) c->tail->next = data;
-        else c->head = data;
-        c->tail = data;
-        c->count++;
-        return;
     }
+    Packet* data = malloc(sizeof(Packet) + len - 6);
+    if (!data) return;
+    *data = (Packet){.from = from, .source = src, .length = (uint16_t)(len - 6)};
+    memcpy(data->bytes, buffer + 6, len - 6);
+    if (c->tail) c->tail->next = data;
+    else c->head = data;
+    c->tail = data;
+    c->count++;
 }
 
 static int read_endpoint(PeerInfo* info, PbView msg)
@@ -889,21 +943,32 @@ static int socket_call(const char* name, PPUContext* ctx, uint8_t* b, uint64_t s
         uint32_t ip;
         memcpy(&ip, b + remote + 4, 4);
         if (!dst) return -22;
-        for (unsigned i = 0; i < MAX_PEERS; i++) {
+        SearchRoute* reply = NULL;
+        unsigned i;
+        for (i = 0; i < MAX_PEERS; i++) {
             PeerInfo* p = &peers[i].info;
-            if ((!peers[i].id && !peers[i].activated) || p->status != 2 || p->ip != ip || p->port != port) continue;
-            struct sockaddr_in to = endpoint(ip, port);
-            memcpy(buffer, &dst, 2);
-            memcpy(buffer + 2, &c->vport, 2);
-            buffer[4] = 1;
-            buffer[5] = 0;
-            memcpy(buffer + 6, b + addr, len);
+            if ((peers[i].id || peers[i].activated) && p->status == 2 && p->ip == ip && p->port == port) break;
+        }
+        if (i == MAX_PEERS) {
+            if (dst != SEARCH_PORT || c->vport != SEARCH_PORT) return -57;
+            reply = search_route(ip, port, GetTickCount64(), 0);
+            if (!reply || !reply->reply) return -57;
+        } else {
             if (!peers[i].id && !peers[i].sent_probe++) fprintf(stderr, "[SIGN] Search TX %u bytes vport %u -> %u.\n", len, c->vport, dst);
             if (peers[i].id && peers[i].sent_probe++ < 12) fprintf(stderr,"[P2P] TX %u bytes %u -> %u\n",len,c->vport,dst);
-            int rc = transmit(buffer,len+6,to);
-            return rc < 0 ? -35 : rc - 6;
         }
-        return -57;
+        struct sockaddr_in to = endpoint(ip, port);
+        memcpy(buffer, &dst, 2);
+        memcpy(buffer + 2, &c->vport, 2);
+        buffer[4] = 1;
+        buffer[5] = 0;
+        memcpy(buffer + 6, b + addr, len);
+        int rc = transmit(buffer,len+6,to);
+        if (reply && rc >= 0) {
+            fprintf(stderr, "[SIGN] Host sent search reply (%u bytes).\n", len);
+            reply->reply = 0;
+        }
+        return rc < 0 ? -35 : rc - 6;
     }
     if (!IS("recvfrom")) return -45;
     if (remote && (!VALID(remote, 16) || !VALID(alen, 4) || PPU_LW(b, alen) < 16)) return -22;
@@ -1004,6 +1069,7 @@ static uint32_t signal_call(const char* name, PPUContext* ctx, uint8_t* b, uint6
     if (IS("DestroyCtx")) {
         for (unsigned i = 0; i < MAX_PEERS; i++)
             if (peers[i].connection) detach(&peers[i]);
+        memset(searches, 0, sizeof searches);
         memset(&sig, 0, sizeof(sig));
         queued = 0;
         return 0;
