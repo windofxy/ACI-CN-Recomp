@@ -93,20 +93,25 @@ static void search_exchange(int host)
     PPU_STH(guest,0xa02,3658);
     PPU_STH(guest,0xa08,10000);
     assert(!net("bind",fd,0xa00,16,0,0,0));
-    if (!host) {
-        PPU_STW(guest,0xa04,0x7f000002);
-        assert(net("sendto",fd,0xb00,4,0,0xa00,16)==4);
-        assert(net("sendto",fd,0xb00,88,0,0xa00,16)==88);
-    }
-    PPU_STW(guest,0xa20,1u<<fd);
-    PPU_STD(guest,0xa30,10);
-    assert(net("socketselect",fd+1,0xa20,0,0,0xa30,0)==1);
-    PPU_STW(guest,0xa40,16);
-    assert(net("recvfrom",fd,0xb00,128,0x80,0xa00,0xa40)==(host ? 88 : 12));
-    assert(PPU_LH(guest,0xa08)==10000);
-    if (host) {
-        assert(net("sendto",fd,0xb00,12,0,0xa00,16)==12);
-        assert(net("sendto",fd,0xb00,12,0,0xa00,16)==-1);
+    if (!host) PPU_STW(guest,0xa04,0x7f000002);
+    // Use the observed search sizes and a synthetic reply to the 441-byte
+    // admission request. The real game supplies the reply payload.
+    for (int phase=0; phase<2; ++phase) {
+        int request=phase ? 441 : 88, reply=phase ? 12 : 168;
+        if (!host) {
+            assert(net("sendto",fd,0xb00,4,0,0xa00,16)==4);
+            assert(net("sendto",fd,0xb00,request,0,0xa00,16)==request);
+        }
+        PPU_STW(guest,0xa20,1u<<fd);
+        PPU_STD(guest,0xa30,10);
+        assert(net("socketselect",fd+1,0xa20,0,0,0xa30,0)==1);
+        PPU_STW(guest,0xa40,16);
+        assert(net("recvfrom",fd,0xb00,512,0x80,0xa00,0xa40)==(host ? request : reply));
+        assert(PPU_LH(guest,0xa08)==10000);
+        if (host) {
+            assert(net("sendto",fd,0xb00,reply,0,0xa00,16)==reply);
+            assert(net("sendto",fd,0xb00,reply,0,0xa00,16)==-1);
+        }
     }
     assert(!net("socketclose",fd,0,0,0,0,0));
     puts("pre-join search exchange passed");

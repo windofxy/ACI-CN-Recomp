@@ -145,12 +145,12 @@ static void signal_peer(Peer* p, uint32_t cmd, uint64_t sent, uint64_t received)
 
 // A searcher has no Matching2 member ID. Keep the confirmed return
 // address separate from room peers so it cannot open a lobby stream.
-enum { SEARCH_PORT = 10000, SEARCH_BYTES = 88 };
+enum { SEARCH_PORT = 10000, SEARCH_BYTES = 88, JOIN_PROBE_BYTES = 441 };
 typedef struct {
     uint32_t ip;
     uint16_t port;
     uint64_t challenge, expires;
-    int confirmed, reply;
+    int confirmed, replies;
 } SearchRoute;
 static SearchRoute searches[MAX_PEERS];
 static int hosting;
@@ -593,11 +593,15 @@ static void incoming(int len, struct sockaddr_in from, uint64_t now)
     memcpy(&src, buffer + 2, 2);
     if (!c || !src || c->count >= 64) return;
     if (!p) {
-        if (dst != SEARCH_PORT || src != SEARCH_PORT || len != SEARCH_BYTES + 6) return;
+        // ACI negotiates admission with the host before calling Matching2 JoinRoom.
+        // Both the search probe and the follow-up request use the same route.
+        if (dst != SEARCH_PORT || src != SEARCH_PORT ||
+            (len - 6 != SEARCH_BYTES && len - 6 != JOIN_PROBE_BYTES)) return;
         SearchRoute* r = search_route(from.sin_addr.s_addr, ntohs(from.sin_port), now, 0);
         if (!r || !r->confirmed) return;
-        if (!r->reply) fprintf(stderr, "[SIGN] Host received search probe on vport %u.\n", dst);
-        r->reply = 1;
+        if (r->replies >= 64) return;
+        fprintf(stderr, "[SIGN] Host received pre-join datagram (%d bytes).\n", len - 6);
+        ++r->replies;
     } else {
         if (!p->id && !p->got_probe++) fprintf(stderr, "[SIGN] Search RX %d bytes vport %u -> %u.\n", len-6, src, dst);
         if (p->id && p->got_probe++ < 12) fprintf(stderr,"[P2P] RX %d bytes %u -> %u\n",len-6,src,dst);
@@ -952,7 +956,7 @@ static int socket_call(const char* name, PPUContext* ctx, uint8_t* b, uint64_t s
         if (i == MAX_PEERS) {
             if (dst != SEARCH_PORT || c->vport != SEARCH_PORT) return -57;
             reply = search_route(ip, port, GetTickCount64(), 0);
-            if (!reply || !reply->reply) return -57;
+            if (!reply || !reply->replies) return -57;
         } else {
             if (!peers[i].id && !peers[i].sent_probe++) fprintf(stderr, "[SIGN] Search TX %u bytes vport %u -> %u.\n", len, c->vport, dst);
             if (peers[i].id && peers[i].sent_probe++ < 12) fprintf(stderr,"[P2P] TX %u bytes %u -> %u\n",len,c->vport,dst);
@@ -965,8 +969,8 @@ static int socket_call(const char* name, PPUContext* ctx, uint8_t* b, uint64_t s
         memcpy(buffer + 6, b + addr, len);
         int rc = transmit(buffer,len+6,to);
         if (reply && rc >= 0) {
-            fprintf(stderr, "[SIGN] Host sent search reply (%u bytes).\n", len);
-            reply->reply = 0;
+            fprintf(stderr, "[SIGN] Host sent pre-join reply (%u bytes).\n", len);
+            --reply->replies;
         }
         return rc < 0 ? -35 : rc - 6;
     }
