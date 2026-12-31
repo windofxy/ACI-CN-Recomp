@@ -169,7 +169,7 @@ In the immersive view the game draws buildings, terrain and trees wherever you l
 
 ### RPCN sign-in
 
-Fill in the `[RPCN]` section to use RPCN protocol 32. Leave `Host` blank for offline mode.
+Fill in the `[RPCN]` section to use RPCN protocol 34. Leave `Host` blank for offline mode.
 
 | Key | Value |
 | --- | --- |
@@ -187,7 +187,7 @@ The client derives the RPCN login value in memory using the same algorithm as RP
 
 ### ACI game server
 
-Configure RPCN as above and run ACI-CN-Game-Server. Put its HTTP or HTTPS base URL (optionally including a path prefix) in `[GameServer] Url` and point `[Game] TssDir` at the folder containing your RPCS3 `NPWR04428_00-*.tss` files. The default TSS folder is `game\tss` next to the executable. For example, a game server started with `--bind-ip 127.0.0.1 --http-port 43180 --no-https` uses this configuration.
+Configure RPCN as above and run ACI-CN-Game-Server. Put its HTTP or HTTPS base URL (optionally including a path prefix) in `[GameServer] Url` and optionally point `[Game] TssDir` at the folder containing your local `NPWR04428_00-*.tss` files. The default TSS folder is `game\tss` next to the executable; when a requested TSS slot is not found locally and RPCN is configured, the client falls back to RPCN `GetTss` (protocol 34) and then the OEL RPCN HTTP TSS endpoint (`port + 2`). For example, a game server started with `--bind-ip 127.0.0.1 --http-port 43180 --no-https` uses this configuration.
 
 ```ini
 [Game]

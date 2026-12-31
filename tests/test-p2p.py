@@ -46,7 +46,7 @@ try:
         digest=hashlib.pbkdf2_hmac('sha3_256', pw.encode('utf-8'),
             b"No matter where you go, everybody's connected.", 200_000).hex().upper()
         with socket.create_connection(('127.0.0.1',port),5) as raw, ctx.wrap_socket(raw,server_hostname='localhost') as sock:
-            assert packet(sock)[3]==struct.pack('<I',32)
+            assert packet(sock)[3]==struct.pack('<I',34)
             body=b'\0'.join([who.encode(),digest.encode(),who.encode(),b'https://example.invalid/avatar',who.encode()+b'@example.invalid',b''])
             sock.sendall(struct.pack('<BHIQ',0,2,15+len(body),1)+body)
             assert packet(sock)[3][0]==0

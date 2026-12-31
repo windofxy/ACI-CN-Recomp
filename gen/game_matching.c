@@ -418,7 +418,7 @@ static int list_reply(EventData* data, unsigned command, PbView view)
     return !data->error;
 }
 
-static uint32_t rpcn_error(unsigned code)
+static uint32_t rpcn_error(unsigned command, unsigned code)
 {
     switch (code) {
     case 0: return 0;
@@ -433,7 +433,10 @@ static uint32_t rpcn_error(unsigned code)
     case 21: return 0x80022b1b;
     case 22: return 0x80022b2c;
     case 23: return 0x80022b07;
-    case 26: return 0x80022b1c;
+    case 26:
+        if (command == SET_EXTERNAL || command == GET_INTERNAL || command == SET_INTERNAL)
+            return 0x80022b13;
+        return 0x80022b1c;
     case 27: return 0x80022b08;
     default: return SERVER_FAILURE;
     }
@@ -472,7 +475,7 @@ static uint32_t decode_reply(Request* request, const uint8_t* reply, size_t size
     unsigned command = request->command;
     if (command == WORLD_LIST) context.sole_world = 0;
     if (!reply || !size) return CONNECTION_CLOSED;
-    uint32_t error = rpcn_error(reply[0]);
+    uint32_t error = rpcn_error(command, reply[0]);
     if (error) return error;
     if (command == SET_USER || command == SET_EXTERNAL ||
         command == SET_INTERNAL || command == SET_MEMBER) return size == 1 ? 0 : SERVER_FAILURE;

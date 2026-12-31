@@ -3,6 +3,8 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winhttp.h>
+#pragma comment(lib, "winhttp")
 #include <security.h>
 #include <schannel.h>
 #include <wincrypt.h>
@@ -18,10 +20,14 @@
 #include "config.h"
 
 enum {
-    RPCN_HEADER = 15, RPCN_PROTOCOL = 32, RPCN_BODY_MAX = 1024 * 1024 + 4096,
+    RPCN_HEADER = 15, RPCN_PROTOCOL = 34,
+    RPCN_BODY_MAX = 0x800000, RPCN_LOGIN_REPLY_MAX = 1024 * 1024,
+    RPCN_HTTP_TSS_MAX = 32 * 1024 * 1024,
     RPCN_LOGIN = 0, RPCN_REQUEST_TICKET = 28, RPCN_GET_NETWORK_TIME = 37,
+    RPCN_GET_TSS = 66,
+    RPCN_ERR_NOT_FOUND = 26, RPCN_ERR_COND_FAIL = 32,
     RPCN_REPLY = 1, RPCN_NOTIFICATION = 2, RPCN_SERVER_INFO = 3,
-    RPCN_IO_MS = 5000, RPCN_HEARTBEAT_MS = 5000,
+    RPCN_IO_MS = 5000, RPCN_TSS_IO_MS = 15000, RPCN_HEARTBEAT_MS = 5000,
     RPCN_RETRY_INTERVAL_MS = 1500, RPCN_RETRY_WINDOW_MS = 15000
 };
 
@@ -180,10 +186,15 @@ static int read_config(RpcnConfig* cfg)
     return 1;
 }
 
+static ULONGLONG io_deadline_ms(const RpcnConnection* conn, ULONGLONG timeout_ms)
+{
+    ULONGLONG end = GetTickCount64() + timeout_ms;
+    return conn->sign_in_deadline && conn->sign_in_deadline < end ? conn->sign_in_deadline : end;
+}
+
 static ULONGLONG io_deadline(const RpcnConnection* conn)
 {
-    ULONGLONG end = GetTickCount64() + RPCN_IO_MS;
-    return conn->sign_in_deadline && conn->sign_in_deadline < end ? conn->sign_in_deadline : end;
+    return io_deadline_ms(conn, RPCN_IO_MS);
 }
 
 static ADDRINFOEXW* resolve_host(const RpcnConfig* cfg, ULONGLONG end)
@@ -640,7 +651,7 @@ static int request(RpcnConnection* conn, unsigned command, const void* body, siz
     put_le(packet + 1, command, 2);
     put_le(packet + 3, RPCN_HEADER + size, 4);
     put_le(packet + 7, id, 8);
-    ULONGLONG deadline = io_deadline(conn);
+    ULONGLONG deadline = io_deadline_ms(conn, command == RPCN_GET_TSS ? RPCN_TSS_IO_MS : RPCN_IO_MS);
     if (!tls_send(conn, packet, sizeof(packet), deadline) || !tls_send(conn, body, size, deadline)) return 0;
     while (read_header(conn, packet, deadline)) {
         size_t n = (size_t)get_le(packet + 3, 4) - RPCN_HEADER;
@@ -685,10 +696,10 @@ static int login(RpcnConnection* conn, const RpcnConfig* cfg, RpcnProfile* info)
     memcpy(auth, cfg->npid, npid_len);
     memcpy(auth + npid_len, cfg->password, password_len);
     memcpy(auth + npid_len + password_len, cfg->token, token_len);
-    unsigned char* reply = malloc(RPCN_BODY_MAX);
+    unsigned char* reply = malloc(RPCN_LOGIN_REPLY_MAX);
     size_t size;
     int ok = reply && request(conn, RPCN_LOGIN, auth, npid_len + password_len + token_len,
-                              reply, RPCN_BODY_MAX, &size);
+                              reply, RPCN_LOGIN_REPLY_MAX, &size);
     SecureZeroMemory(auth, sizeof(auth));
     if (ok && reply[0]) {
         fprintf(stderr, "[RPCN] Login rejected (result %u).\n", reply[0]);
@@ -921,6 +932,161 @@ enum RpcnStatus rpcn_status(void)
     enum RpcnStatus result = status;
     ReleaseSRWLockShared(&session_lock);
     return result;
+}
+
+static uint64_t current_psn_time(void)
+{
+    uint64_t now = rpcn_network_time();
+    if (now) return now;
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t tick = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    return tick / 10 + 50491123200000000ull;
+}
+
+static int valid_comm_id(const char comm_id[12])
+{
+    for (int i = 0; i < 9; i++) {
+        unsigned char c = (unsigned char)comm_id[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return 0;
+    }
+    return comm_id[9] == '_' &&
+           comm_id[10] >= '0' && comm_id[10] <= '9' &&
+           comm_id[11] >= '0' && comm_id[11] <= '9';
+}
+
+enum RpcnTssResult rpcn_get_tss(const char comm_id[12], int32_t slot, uint64_t timestamp,
+                                uint8_t** data_out, uint32_t* size_out, uint64_t* mtime_out)
+{
+    *data_out = NULL;
+    *size_out = 0;
+    *mtime_out = 0;
+    if (!comm_id || !valid_comm_id(comm_id) || slot < 0) return RPCN_TSS_ERROR;
+    if (rpcn_status() != RPCN_ONLINE) return RPCN_TSS_UNSUPPORTED;
+
+    unsigned char req[24];
+    memcpy(req, comm_id, 12);
+    put_le(req + 12, (uint32_t)slot, 4);
+    put_le(req + 16, timestamp, 8);
+
+    RpcnJob* job = rpcn_submit(RPCN_GET_TSS, req, sizeof(req), RPCN_BODY_MAX);
+    if (!job) return RPCN_TSS_ERROR;
+
+    const unsigned char* reply = NULL;
+    size_t reply_size = 0;
+    rpcn_job_result(job, 1, &reply, &reply_size);
+
+    enum RpcnTssResult res = RPCN_TSS_ERROR;
+    if (reply && reply_size >= 1) {
+        if (reply[0] == RPCN_ERR_NOT_FOUND) {
+            res = RPCN_TSS_NOT_FOUND;
+        } else if (reply[0] == RPCN_ERR_COND_FAIL) {
+            res = RPCN_TSS_NOT_MODIFIED;
+        } else if (reply[0] == 0 && reply_size >= 13) {
+            uint64_t mtime = get_le(reply + 1, 8);
+            uint64_t len = get_le(reply + 9, 4);
+            if (len == reply_size - 13) {
+                uint8_t* copy = len ? malloc((size_t)len) : NULL;
+                if (!len || copy) {
+                    if (len) memcpy(copy, reply + 13, (size_t)len);
+                    *data_out = copy;
+                    *size_out = (uint32_t)len;
+                    *mtime_out = mtime;
+                    res = RPCN_TSS_OK;
+                }
+            }
+        }
+    }
+    rpcn_job_release(job);
+    return res;
+}
+
+enum RpcnTssResult rpcn_http_tss(const char comm_id[12], int32_t slot,
+                                 uint8_t** data_out, uint32_t* size_out, uint64_t* mtime_out)
+{
+    *data_out = NULL;
+    *size_out = 0;
+    *mtime_out = 0;
+    if (!comm_id || !valid_comm_id(comm_id) || slot < 0) return RPCN_TSS_ERROR;
+
+    char host[256], port_str[6];
+    if (!config_string("Host", host, sizeof(host)) || !host[0] ||
+        !config_string("Port", port_str, sizeof(port_str))) return RPCN_TSS_UNSUPPORTED;
+    if (!port_str[0]) strcpy_s(port_str, sizeof(port_str), "31313");
+    char* end = NULL;
+    unsigned long port = strtoul(port_str, &end, 10);
+    if (*end || !port || port > 65535 || strspn(port_str, "0123456789") != strlen(port_str))
+        return RPCN_TSS_UNSUPPORTED;
+    INTERNET_PORT tss_port = (INTERNET_PORT)(port <= 65533 ? port + 2 : 65535);
+
+    wchar_t wide_host[256], wide_path[128];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, host, -1, wide_host, ARRAYSIZE(wide_host)) ||
+        swprintf_s(wide_path, ARRAYSIZE(wide_path), L"/tss/%.12hs/%.12hs-%d.tss", comm_id, comm_id, slot) < 0)
+        return RPCN_TSS_ERROR;
+
+    HINTERNET session = WinHttpOpen(L"ACI-CN-Recomp", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) return RPCN_TSS_ERROR;
+    enum RpcnTssResult res = RPCN_TSS_ERROR;
+    HINTERNET conn = NULL, req = NULL;
+    uint8_t* buf = NULL;
+    size_t size = 0, cap = 0;
+
+    if (!WinHttpSetTimeouts(session, 5000, 5000, 10000, 15000)) goto done;
+    conn = WinHttpConnect(session, wide_host, tss_port, 0);
+    if (!conn) goto done;
+    req = WinHttpOpenRequest(conn, L"GET", wide_path, NULL,
+                             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+    if (!req) goto done;
+    DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
+    if (!WinHttpSetOption(req, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)) ||
+        !WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, NULL, 0, 0, 0) ||
+        !WinHttpReceiveResponse(req, NULL)) goto done;
+
+    DWORD http_status = 0, status_len = sizeof(http_status);
+    if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             NULL, &http_status, &status_len, NULL)) goto done;
+    if (http_status == 404) {
+        res = RPCN_TSS_NOT_FOUND;
+        goto done;
+    }
+    if (http_status != 200) goto done;
+
+    for (;;) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(req, &avail)) goto done;
+        if (!avail) break;
+        if (avail > RPCN_HTTP_TSS_MAX - size) goto done;
+        if (size + avail > cap) {
+            size_t next_cap = cap ? cap * 2 : 65536;
+            while (next_cap < size + avail) next_cap *= 2;
+            if (next_cap > RPCN_HTTP_TSS_MAX) next_cap = RPCN_HTTP_TSS_MAX;
+            uint8_t* grown = realloc(buf, next_cap);
+            if (!grown) goto done;
+            buf = grown;
+            cap = next_cap;
+        }
+        DWORD got = 0;
+        if (!WinHttpReadData(req, buf + size, avail, &got)) goto done;
+        if (!got) break;
+        size += got;
+    }
+    if (!size) {
+        res = RPCN_TSS_NOT_FOUND;
+        goto done;
+    }
+    *data_out = buf;
+    *size_out = (uint32_t)size;
+    *mtime_out = current_psn_time();
+    buf = NULL;
+    res = RPCN_TSS_OK;
+
+done:
+    free(buf);
+    if (req) WinHttpCloseHandle(req);
+    if (conn) WinHttpCloseHandle(conn);
+    WinHttpCloseHandle(session);
+    return res;
 }
 
 int rpcn_profile(RpcnProfile* out)

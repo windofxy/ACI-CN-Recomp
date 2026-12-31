@@ -4003,9 +4003,108 @@ static void m2_queue(const char* name, uint32_t optp, uint32_t reqid_out,
 static int g_np_ticket_fire;
 enum { NP_TICKET_SZ = 256 };
 
-enum { TSS_OVERLAY_SLOT = 15, TSS_OVERLAY_MASK = 1u << TSS_OVERLAY_SLOT };
+enum { TSS_OVERLAY_SLOT = 15, TSS_OVERLAY_MASK = 1u << TSS_OVERLAY_SLOT, TSS_REMOTE_SLOTS = 32 };
 enum { TSS_NOT_ATTEMPTED, TSS_PRELOADING, TSS_MOUNTED, TSS_PRELOAD_FAILED };
 static volatile LONG tss_preload_state;
+
+typedef struct {
+    int32_t slot;
+    uint8_t* data;
+    uint32_t size;
+    uint64_t mtime;
+    int used;
+} TssRemoteEntry;
+
+static SRWLOCK tss_remote_lock = SRWLOCK_INIT;
+static TssRemoteEntry tss_remote_cache[TSS_REMOTE_SLOTS];
+
+static int tss_valid_dpl(const uint8_t* header, uint64_t total)
+{
+    enum { FHM_HEADER_SIZE = 0x48 };
+    return total <= INT32_MAX && total >= 20 &&
+           memcmp(header, "DPL\x01", 4) == 0 &&
+           PPU_LW(header, 16) <= total - 20 &&
+           PPU_LW(header, 12) != 0 &&
+           PPU_LW(header, 12) <= PPU_LW(header, 16) / FHM_HEADER_SIZE;
+}
+
+static uint32_t tss_serve_memory(int32_t slot, uint32_t status, uint32_t data, uint32_t capacity,
+                                 uint64_t offset, uint64_t last_byte,
+                                 const uint8_t* bytes, uint32_t total, uint64_t mtime)
+{
+    enum { READ_FAILED = 0x8002a10bu };
+    if (slot == TSS_OVERLAY_SLOT && !capacity && !tss_valid_dpl(bytes, total)) {
+        fprintf(stderr, "[TSS] Slot 15 has an invalid DPL header or size.\n");
+        return READ_FAILED;
+    }
+    uint64_t end = last_byte < total ? last_byte + 1 : total;
+    if (offset > end) offset = end;
+    uint64_t available = end - offset;
+    DWORD count = capacity < available ? capacity : (DWORD)available;
+    if (count) memcpy(g_base + data, bytes + offset, count);
+
+    PPU_STD(g_base, status, mtime);
+    PPU_STW(g_base, status + 8, offset != 0 || end != total || (data && count < available));
+    PPU_STW(g_base, status + 12, total);
+    fprintf(stderr, "[TSS] Slot %d: %u bytes available, %lu read (RPCN).\n", slot, total, count);
+    return count;
+}
+
+static uint32_t tss_read_remote(int32_t slot, uint32_t status, uint32_t data, uint32_t capacity,
+                                uint64_t offset, uint64_t last_byte)
+{
+    enum { DATA_NOT_FOUND = 0x8002a44au };
+    AcquireSRWLockShared(&tss_remote_lock);
+    for (unsigned i = 0; i < TSS_REMOTE_SLOTS; i++) {
+        if (tss_remote_cache[i].used && tss_remote_cache[i].slot == slot) {
+            uint32_t res = tss_serve_memory(slot, status, data, capacity, offset, last_byte,
+                                            tss_remote_cache[i].data, tss_remote_cache[i].size,
+                                            tss_remote_cache[i].mtime);
+            ReleaseSRWLockShared(&tss_remote_lock);
+            return res;
+        }
+    }
+    ReleaseSRWLockShared(&tss_remote_lock);
+
+    uint8_t* fetched = NULL;
+    uint32_t fetched_size = 0;
+    uint64_t fetched_mtime = 0;
+    const char* source = "RPCN GetTss";
+    enum RpcnTssResult r = rpcn_get_tss("NPWR04428_00", slot, 0, &fetched, &fetched_size, &fetched_mtime);
+    if (r == RPCN_TSS_NOT_FOUND || r == RPCN_TSS_UNSUPPORTED) {
+        source = "RPCN HTTP";
+        r = rpcn_http_tss("NPWR04428_00", slot, &fetched, &fetched_size, &fetched_mtime);
+    }
+    if (r != RPCN_TSS_OK || !fetched || !fetched_size) {
+        free(fetched);
+        return DATA_NOT_FOUND;
+    }
+
+    fprintf(stderr, "[TSS] Slot %d downloaded from %s (%u bytes).\n", slot, source, fetched_size);
+    AcquireSRWLockExclusive(&tss_remote_lock);
+    TssRemoteEntry* entry = NULL;
+    for (unsigned i = 0; i < TSS_REMOTE_SLOTS; i++) {
+        if (tss_remote_cache[i].used && tss_remote_cache[i].slot == slot) {
+            entry = &tss_remote_cache[i];
+            free(entry->data);
+            break;
+        }
+        if (!entry && !tss_remote_cache[i].used) entry = &tss_remote_cache[i];
+    }
+    if (entry) {
+        *entry = (TssRemoteEntry){.slot = slot, .data = fetched, .size = fetched_size,
+                                  .mtime = fetched_mtime, .used = 1};
+        uint32_t res = tss_serve_memory(slot, status, data, capacity, offset, last_byte,
+                                        entry->data, entry->size, entry->mtime);
+        ReleaseSRWLockExclusive(&tss_remote_lock);
+        return res;
+    }
+    ReleaseSRWLockExclusive(&tss_remote_lock);
+    uint32_t res = tss_serve_memory(slot, status, data, capacity, offset, last_byte,
+                                    fetched, fetched_size, fetched_mtime);
+    free(fetched);
+    return res;
+}
 
 static int tss_path(wchar_t* path, size_t capacity, int32_t slot)
 {
@@ -4056,7 +4155,12 @@ static uint32_t tss_read(PPUContext* ctx)
     if (!tss_path(path, ARRAYSIZE(path), slot)) return INVALID_ARGUMENT;
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (file == INVALID_HANDLE_VALUE) {
-        fprintf(stderr, "[TSS] Could not open slot %d (Windows error %lu).\n", slot, GetLastError());
+        DWORD err = GetLastError();
+        if ((err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) && rpcn_enabled()) {
+            uint32_t remote = tss_read_remote(slot, status, data, capacity, offset, last_byte);
+            if (remote != DATA_NOT_FOUND) return remote;
+        }
+        fprintf(stderr, "[TSS] Could not open slot %d (Windows error %lu).\n", slot, err);
         return DATA_NOT_FOUND;
     }
     LARGE_INTEGER file_size;
@@ -4068,13 +4172,10 @@ static uint32_t tss_read(PPUContext* ctx)
     }
     uint64_t total = (uint64_t)file_size.QuadPart;
     if (slot == TSS_OVERLAY_SLOT && !capacity) {
-        enum { FHM_HEADER_SIZE = 0x48 };
         uint8_t header[20];
         DWORD got;
-        if (total > INT32_MAX || !ReadFile(file, header, sizeof header, &got, NULL) ||
-            got != sizeof header || memcmp(header, "DPL\x01", 4) != 0 ||
-            PPU_LW(header, 16) > total - sizeof header ||
-            !PPU_LW(header, 12) || PPU_LW(header, 12) > PPU_LW(header, 16) / FHM_HEADER_SIZE) {
+        if (!ReadFile(file, header, sizeof header, &got, NULL) ||
+            got != sizeof header || !tss_valid_dpl(header, total)) {
             fprintf(stderr, "[TSS] Slot 15 has an invalid DPL header or size.\n");
             CloseHandle(file);
             return READ_FAILED;
@@ -5151,7 +5252,7 @@ static int misc_hle(const char* name, PPUContext* ctx){
     if (IS("sceNpTusCreateTitleCtx")){ R(3)=1; return 1; }
     if (IS("sceNpTusCreateTransactionCtx")){ R(3)=2; return 1; }
     if (IS("sceNpTssGetData")){
-        if (config_get("GameServer", "Url") || (int32_t)R(4) == TSS_OVERLAY_SLOT) {
+        if (config_get("GameServer", "Url") || rpcn_enabled() || (int32_t)R(4) == TSS_OVERLAY_SLOT) {
             R(3)=tss_read(ctx); return 1;
         }
         uint32_t st=(uint32_t)R(5), stsz=(uint32_t)R(6);

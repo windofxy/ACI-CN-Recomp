@@ -5,6 +5,13 @@
 #include <stdint.h>
 
 enum RpcnStatus { RPCN_DISABLED, RPCN_CONNECTING, RPCN_ONLINE, RPCN_FAILED, RPCN_RECONNECTING };
+enum RpcnTssResult {
+    RPCN_TSS_OK = 0,
+    RPCN_TSS_NOT_FOUND = 1,
+    RPCN_TSS_NOT_MODIFIED = 2,
+    RPCN_TSS_UNSUPPORTED = 3,
+    RPCN_TSS_ERROR = 4
+};
 enum { RPCN_NPID_SIZE = 17, RPCN_NAME_SIZE = 49, RPCN_AVATAR_SIZE = 128,
        RPCN_COOKIE_MAX = 1024, RPCN_TICKET_MAX = 4096 };
 
@@ -22,6 +29,10 @@ uint64_t rpcn_network_time(void);
 int rpcn_request_ticket(const char* service, const void* cookie, size_t size);
 int rpcn_ticket_result(int32_t* result);
 uint32_t rpcn_get_ticket(void* data, uint32_t capacity);
+enum RpcnTssResult rpcn_get_tss(const char comm_id[12], int32_t slot, uint64_t timestamp,
+                                uint8_t** data, uint32_t* size, uint64_t* mtime);
+enum RpcnTssResult rpcn_http_tss(const char comm_id[12], int32_t slot,
+                                 uint8_t** data, uint32_t* size, uint64_t* mtime);
 
 typedef struct RpcnJob RpcnJob;
 RpcnJob* rpcn_submit(unsigned command, const void* body, size_t size, size_t reply_capacity);

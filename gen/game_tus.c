@@ -60,7 +60,7 @@ static Title titles[MAX_CONTEXTS];
 static Transaction transactions[MAX_CONTEXTS];
 static uint32_t next_id = 1;
 
-/* RPCN 32 uses a 12-byte communication ID followed by a sized protobuf. */
+/* RPCN uses a 12-byte communication ID followed by a sized protobuf. */
 static void encode_integer(Encoder* e, uint64_t value)
 {
     while (value >= 128) {
