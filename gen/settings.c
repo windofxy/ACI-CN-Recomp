@@ -24,6 +24,7 @@ static const Entry table[SETTING_COUNT] = {
     [SETTING_FRAME_RATE] = {"Video", "FrameRateLimit", KIND_INTEGER, 30, 240, 30},
     [SETTING_ANISOTROPY] = {"Video", "AnisotropicFiltering", KIND_INTEGER, 1, 16, 1},
     [SETTING_SHOW_FPS] = {"Video", "ShowFps", KIND_INTEGER, 0, 1, 0},
+    [SETTING_HEAT_BLUR] = {"Video", "HeatBlur", KIND_INTEGER, 0, 1, 1},
     [SETTING_LONG_MISSIONS] = {"Game", "LongMissions", KIND_INTEGER, 0, 1, 0},
     [SETTING_NO_CAMERA_SHAKE] = {"Game", "DisableCameraShake", KIND_INTEGER, 0, 1, 0},
     [SETTING_IGNORE_PENALTY_FILTER] = {"Game", "IgnorePenaltyFilter", KIND_INTEGER, 0, 1, 1},
