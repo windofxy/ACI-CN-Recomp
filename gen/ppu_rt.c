@@ -1555,6 +1555,7 @@ int ppu_long_missions(void){ return settings_get(SETTING_LONG_MISSIONS); }
 // Skip the Lua AddLeftRoomParam history write. Matching2 still leaves normally.
 int ppu_allow_room_rejoin(void){ return settings_get(SETTING_ALLOW_ROOM_REJOIN); }
 int ppu_no_camera_shake(void){ return settings_get(SETTING_NO_CAMERA_SHAKE); }
+int ppu_no_heat_blur(void){ return !settings_get(SETTING_HEAT_BLUR); }
 
 int ppu_acipatch(uint32_t* n){
     static int on=-1; static uint32_t want;

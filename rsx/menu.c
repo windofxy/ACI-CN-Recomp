@@ -58,6 +58,7 @@ static const Row graphics_rows[] = {
     {"Frame Rate Limit", SETTING_FRAME_RATE, LIST(rates), "Set the highest frame rate the game may reach.\nThe original game runs at 30."},
     {"Anisotropic Filtering", SETTING_ANISOTROPY, LIST(filters), "Keep the ground sharp when seen from a low angle."},
     {"Show Frame Rate", SETTING_SHOW_FPS, LIST(off_on), "Display the frame rate in the upper right corner."},
+    {"Heat Blur", SETTING_HEAT_BLUR, LIST(off_on), "Show the heat distortion effect behind aircraft engines.\nTurn this off to disable heat shimmer immediately."},
 };
 static const Row vr_rows[] = {
     {"VR Mode", SETTING_VR, LIST(off_on), "Play with a VR headset.\nConnect the headset before starting the game."},

@@ -131,6 +131,7 @@ A few settings in `config.ini`:
 | `[Video] FrameRateLimit` | Rendered frames per second, from `30` to `240`. Defaults to `30`, which uses the original pacing |
 | `[Video] AnisotropicFiltering` | `1` (off) to `16`. Higher values keep the ground sharp when seen from a low angle |
 | `[Video] ShowFps` | `1` displays the frame rate in the upper right corner |
+| `[Video] HeatBlur` | F4 > Graphics > Heat Blur. `1` (default) shows the aircraft exhaust heat distortion effect. Set to `0` to disable it immediately |
 | `[Video] PrepareShaders` | `1` prepares the game's shaders in the background and remembers the ones used in earlier sessions. This is the default. `0` turns both off |
 | `[Modding] TextureReplacements` | `1` uses the textures in the `mods` folder. This is the default. See [Texture replacement](#texture-replacement) |
 | `[Modding] DumpTextures` | `1` saves every texture the game uses to `dump\textures`. Defaults to `0` |

@@ -83,3 +83,4 @@
 0x0068340c 0xed8c582a guard extern int ppu_gcm_extended_frame_rate(void); extern float ppu_hit_step_scale(float); if (ppu_gcm_extended_frame_rate()) ctx->f[12] = (double)(float)(ctx->f[12] + ctx->f[11] * ppu_hit_step_scale(PPU_LFS(base, (uint32_t)ctx->r[17])));
 0x006834b8 0xedad0028 guard extern int ppu_gcm_extended_frame_rate(void); extern float ppu_hit_damp(float, float, float); if (ppu_gcm_extended_frame_rate()) ctx->f[13] = (double)ppu_hit_damp((float)ctx->f[13], PPU_LFS(base, (uint32_t)(ctx->r[6] + 8)), PPU_LFS(base, (uint32_t)ctx->r[17]));
 0x00683530 0xed6b0028 guard extern int ppu_gcm_extended_frame_rate(void); extern float ppu_hit_damp(float, float, float); if (ppu_gcm_extended_frame_rate()) ctx->f[11] = (double)ppu_hit_damp((float)ctx->f[11], PPU_LFS(base, (uint32_t)(ctx->r[6] + 12)), PPU_LFS(base, (uint32_t)ctx->r[17]));
+0x0027dba0 0x2c230000 guard extern int ppu_no_heat_blur(void); if (ppu_no_heat_blur()) return;
