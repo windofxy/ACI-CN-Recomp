@@ -214,6 +214,27 @@ During sign-in the runtime uses the RPCN account profile and network clock. Gues
 
 The client derives the RPCN login value in memory using the same algorithm as RPCS3. Replace any previously copied `rpcn.yml` password value with the original account password. Save `config.ini` as UTF-8 for passwords containing non-ASCII characters.
 
+### TUS backups and one-time restore
+
+While online, the game backs up each complete TUS upload before sending it to RPCN.
+Backups are kept beside `game.exe` in `tus/<RPCN account>/backups/`. A backup
+does not confirm that RPCN accepted the upload. A local backup failure does
+not block the upload. Old backups remain until you remove them.
+
+To restore a slot, close the game and **copy** a backup into the account
+folder, one level above `backups`. Keep the final 20-digit slot number and
+append `.tdt.restore`. For example, copy
+`2027-01-02_120000_NPWR04428_00_00000000000000000003.tdt` to
+`tus/<RPCN account>/00000000000000000003.tdt.restore`.
+OEL backups use the same raw format. For a multi-slot restore, select
+matching backups from the same session.
+
+The next online read of that slot consumes the file once. The next in-game
+save can overwrite the cloud copy. Keep the original backups until you have
+checked the result after restarting. An **empty** restore file reports a
+missing slot to the game. Only use this deliberately. Unreadable files and
+files larger than 1 MiB are left in place and the read falls back to RPCN.
+
 ### ACI game server
 
 Configure RPCN as above and run ACI-CN-Game-Server. Put its HTTP or HTTPS base URL (optionally including a path prefix) in `[GameServer] Url` and point `[Game] TssDir` at the folder containing your RPCS3 `NPWR04428_00-*.tss` files. The default TSS folder is `game\tss` next to the executable. For example, a game server started with `--bind-ip 127.0.0.1 --http-port 43180 --no-https` uses this configuration.

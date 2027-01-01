@@ -343,6 +343,90 @@ static int finish_request(Transaction* tx, uint8_t* base, int wait)
     return 1;
 }
 
+/* OEL layout, rooted beside the executable instead of RPCS3's title directory.
+   Both the target NP ID and the communication ID have already been validated. */
+static int tus_directory(const Transaction* tx, wchar_t* dir)
+{
+    const Title* title = find_title(tx->title);
+    if (!title || memcmp(title->comm_id, "NPWR04428_00", COMM_ID_SIZE)) return 0;
+    DWORD n = GetModuleFileNameW(NULL, dir, MAX_PATH);
+    if (!n || n >= MAX_PATH) return 0;
+    wchar_t* tail = wcsrchr(dir, L'\\');
+    if (!tail || tail - dir + 5 + RPCN_NPID_SIZE > MAX_PATH) return 0;
+    wcscpy(tail, L"\\tus");
+    if (!CreateDirectoryW(dir, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return 0;
+    swprintf(tail + 4, MAX_PATH - (tail + 4 - dir), L"\\%hs", tx->npid);
+    return CreateDirectoryW(dir, NULL) || GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+static int backup_data(const Transaction* tx)
+{
+    wchar_t dir[MAX_PATH], path[MAX_PATH];
+    if (!tus_directory(tx, dir) || wcslen(dir) + 10 > MAX_PATH) return 0;
+    wcscat(dir, L"\\backups");
+    if (!CreateDirectoryW(dir, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return 0;
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    for (unsigned i = 0; i < 1000; ++i) {
+        wchar_t suffix[8] = L"";
+        if (i) swprintf(suffix, ARRAYSIZE(suffix), L"_%03u", i);
+        int n = swprintf(path, MAX_PATH, L"%ls\\%04u-%02u-%02u_%02u%02u%02u%ls_NPWR04428_00_%020u.tdt",
+                         dir, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
+                         suffix, tx->slot);
+        if (n < 0 || n >= MAX_PATH) return 0;
+        HANDLE f = CreateFileW(path, GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW, 0, NULL);
+        if (f == INVALID_HANDLE_VALUE) {
+            if (GetLastError() == ERROR_FILE_EXISTS) continue;
+            return 0;
+        }
+        DWORD written;
+        int ok = WriteFile(f, tx->upload, tx->upload_size, &written, NULL) && written == tx->upload_size;
+        if (!ok) {
+            FILE_DISPOSITION_INFO discard = {TRUE};
+            SetFileInformationByHandle(f, FileDispositionInfo, &discard, sizeof(discard));
+        }
+        return CloseHandle(f) && ok;
+    }
+    return 0;
+}
+
+/* Only consume a restore after successfully reading the entire file.
+   Keep remaining bytes in the normal transaction for subsequent chunks. */
+static int restore_data(Transaction* tx)
+{
+    wchar_t dir[MAX_PATH], path[MAX_PATH];
+    if (!tus_directory(tx, dir)) return 0;
+    int n = swprintf(path, MAX_PATH, L"%ls\\%020u.tdt.restore", dir, tx->slot);
+    if (n < 0 || n >= MAX_PATH) return 0;
+    HANDLE f = CreateFileW(path, GENERIC_READ | DELETE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) {
+        if (GetLastError() != ERROR_FILE_NOT_FOUND)
+            fprintf(stderr, "[TUS] Cannot open restore slot %u, using RPCN\n", tx->slot);
+        return 0;
+    }
+    LARGE_INTEGER length;
+    DWORD got;
+    uint8_t* data = NULL;
+    FILE_DISPOSITION_INFO consume = {TRUE};
+    if (!GetFileSizeEx(f, &length) || length.QuadPart < 0 || length.QuadPart > DATA_MAX ||
+        (length.LowPart && (!(data = malloc(length.LowPart)) ||
+         !ReadFile(f, data, length.LowPart, &got, NULL) || got != length.LowPart)) ||
+        !SetFileInformationByHandle(f, FileDispositionInfo, &consume, sizeof(consume))) {
+        CloseHandle(f);
+        free(data);
+        fprintf(stderr, "[TUS] Restore failed slot %u, using RPCN\n", tx->slot);
+        return 0;
+    }
+    CloseHandle(f);
+    Bytes owner = {(const uint8_t*)tx->npid, strlen(tx->npid)};
+    tx->read_status = (Status){.owner=owner, .author=owner, .has_data=length.LowPart != 0};
+    tx->read_storage = data;
+    tx->read_remaining = (Bytes){data, length.LowPart};
+    tx->read_size = length.LowPart;
+    fprintf(stderr, "[TUS] Restored slot %u (%u bytes)\n", tx->slot, tx->read_size);
+    return 1;
+}
+
 #define ARG(n) ((uint32_t)ctx->r[n])
 
 static uint32_t get_data(Transaction* tx, PPUContext* ctx, uint8_t* base, uint64_t size,
@@ -355,15 +439,17 @@ static uint32_t get_data(Transaction* tx, PPUContext* ctx, uint8_t* base, uint64
     tx->out = ARG(6);
     tx->data_out = ARG(8);
     tx->capacity = ARG(9);
-    if (continue_read) {
+    if (!continue_read) {
+        clear_work(tx);
+        tx->command = GET_DATA;
+        tx->slot = ARG(5);
+        strcpy(tx->npid, npid);
+    }
+    if (continue_read || restore_data(tx)) {
         tx->result = copy_read_data(tx, base);
         if (!tx->read_remaining.size) release_reply(tx);
         return 0;
     }
-    clear_work(tx);
-    tx->command = GET_DATA;
-    tx->slot = ARG(5);
-    strcpy(tx->npid, npid);
     uint8_t packet[64];
     RpcnProtoTusRequest r = {.user=tus_id(npid), .count=1, .slots={tx->slot}};
     int n = encode_payload(GET_DATA, &r, packet, sizeof(packet));
@@ -409,6 +495,11 @@ static uint32_t set_data(Transaction* tx, PPUContext* ctx, uint8_t* base, uint64
         .data={tx->upload,total}, .info={info_length ? base + info + 8 : NULL,info_length},
         .author=tus_id(author), .has_date=!!date, .date=date ? PPU_LD(base,date) : 0};
     int n = encode_payload(SET_DATA, &r, packet, total + INFO_MAX + 128);
+    if (n >= 0) {
+        strcpy(tx->npid, npid);
+        fprintf(stderr, "[TUS] Backup %s slot %u (%u bytes)\n",
+                backup_data(tx) ? "saved" : "failed", tx->slot, total);
+    }
     clear_work(tx);
     uint32_t result = n < 0 ? INVALID : queue_request(tx, packet, n);
     free(packet);
