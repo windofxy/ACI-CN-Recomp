@@ -2714,62 +2714,109 @@ static uint32_t evq_pop(uint32_t id, LvEvent* out, uint64_t timeout_us){
 
 static uint32_t gcm_ctx_ea, gcm_ctrl_ea, gcm_label_ea, gcm_cfg_local_ea, gcm_io_ea, gcm_io_size;
 static uint32_t gcm_cb_ea, gcm_cb_size;
+// Index commands keep only 29 address bits. Allocate IO pages, not guest
+// memory: guest_alloc can return an EA that is not aligned to a MiB.
+enum { GCM_PAGE=1u<<20, GCM_IO_LIMIT=1u<<29, GCM_PAGES=GCM_IO_LIMIT/GCM_PAGE };
+#define GCM_MAP_FAILED 0x802100ffu
 typedef struct { uint32_t ea, io, size; } GcmIoMap;
-static GcmIoMap g_gcmio[64]; static int g_ngcmio=0;
-static uint32_t gcm_io_next;
-static void gcm_iomap_add(uint32_t ea, uint32_t io, uint32_t size);
-static uint32_t gcm_addr2off(uint32_t a){
-    if(a>=gcm_cb_ea && a<gcm_cb_ea+gcm_cb_size) return a-gcm_cb_ea;
-    if(a>=gcm_cfg_local_ea && a<gcm_cfg_local_ea+0xF900000u) return a-gcm_cfg_local_ea;
-    for(int i=0;i<g_ngcmio;i++)
-        if(a>=g_gcmio[i].ea && a<g_gcmio[i].ea+g_gcmio[i].size) return g_gcmio[i].io+(a-g_gcmio[i].ea);
-    {
-        static uint32_t io_auto=0x10000000u;
-        uint32_t base=a&~0xfffffu, io=io_auto;
-        io_auto+=0x100000;
-        fprintf(stderr,"[GCM] addr2off automap ea=0x%x -> window 0x%x io=0x%x\n",a,base,io);
-        gcm_iomap_add(base,io,0x100000);
-        return io+(a-base);
-    }
-}
-static uint32_t gcm_ioff2ea(uint32_t o){
-    if(o<gcm_cb_size) return gcm_cb_ea+o;
-    for(int i=0;i<g_ngcmio;i++)
-        if(o>=g_gcmio[i].io && o<g_gcmio[i].io+g_gcmio[i].size) return g_gcmio[i].ea+(o-g_gcmio[i].io);
-    return 0;
-}
+static GcmIoMap g_gcmio[GCM_PAGES];
+static int g_ngcmio;
+static SRWLOCK gcm_map_lock=SRWLOCK_INIT;
+// Publish the remaining byte count and EA together for the RSX hot path.
+static uint64_t gcm_pages[GCM_PAGES];
+
 static uint32_t gcm_ioff2ea_run(uint32_t o, uint32_t* run){
     if(o<gcm_cb_size){ *run=gcm_cb_size-o; return gcm_cb_ea+o; }
-    for(int i=0;i<g_ngcmio;i++)
-        if(o>=g_gcmio[i].io && o<g_gcmio[i].io+g_gcmio[i].size){
-            *run=g_gcmio[i].io+g_gcmio[i].size-o; return g_gcmio[i].ea+(o-g_gcmio[i].io); }
-    *run=0; return 0;
+    *run=0;
+    if(o>=GCM_IO_LIMIT) return 0;
+    uint64_t page=__atomic_load_n(&gcm_pages[o/GCM_PAGE],__ATOMIC_ACQUIRE);
+    uint32_t delta=o%GCM_PAGE, size=(uint32_t)(page>>32);
+    if(delta>=size) return 0;
+    *run=size-delta;
+    return (uint32_t)page+delta;
 }
-static void gcm_iomap_add(uint32_t ea, uint32_t io, uint32_t size){
-    for(int i=0;i<g_ngcmio;){
-        int ov_ea = g_gcmio[i].ea < ea+size && ea < g_gcmio[i].ea+g_gcmio[i].size;
-        int ov_io = g_gcmio[i].io < io+size && io < g_gcmio[i].io+g_gcmio[i].size;
-        if(ov_ea || ov_io){
-            fprintf(stderr,"[GCM] iomap displace ea=0x%x io=0x%x size=0x%x\n",
-                    g_gcmio[i].ea,g_gcmio[i].io,g_gcmio[i].size);
-            g_gcmio[i]=g_gcmio[--g_ngcmio];
-        } else i++;
+static uint32_t gcm_ioff2ea(uint32_t o){
+    uint32_t run;
+    return gcm_ioff2ea_run(o,&run);
+}
+
+// First fit, including holes left by cellGcmUnmapEaIoAddress. Automatic
+// translations prefer the old upper window but share reservations with maps.
+static uint32_t gcm_io_find(uint32_t start, uint32_t size){
+    uint32_t first=(gcm_cb_size+GCM_PAGE-1)/GCM_PAGE;
+    if(start<first) start=first;
+    uint32_t need=(size+GCM_PAGE-1)/GCM_PAGE, free_pages=0;
+    for(uint32_t i=start;i<GCM_PAGES;i++){
+        if(__atomic_load_n(&gcm_pages[i],__ATOMIC_RELAXED)) free_pages=0;
+        else if(++free_pages==need) return (i+1-need)*GCM_PAGE;
     }
-    if(g_ngcmio<(int)(sizeof g_gcmio/sizeof g_gcmio[0])){
-        g_gcmio[g_ngcmio].ea=ea; g_gcmio[g_ngcmio].io=io; g_gcmio[g_ngcmio].size=size; g_ngcmio++;
-    } else fprintf(stderr,"[GCM] iomap TABLE FULL, dropping ea=0x%x\n",ea);
+    return UINT32_MAX;
+}
+
+// Caller holds gcm_map_lock. Validate the entire range before publishing it.
+static uint32_t gcm_iomap_locked(uint32_t ea, uint32_t size, uint32_t io, int automatic){
+    if(!ea || !size || size>GCM_IO_LIMIT || (uint64_t)ea+size>g_size) return UINT32_MAX;
+    for(int i=0;i<g_ngcmio;i++){
+        GcmIoMap m=g_gcmio[i];
+        if(ea==m.ea && size==m.size && (io==UINT32_MAX || io==m.io)) return m.io;
+        if(ea<m.ea+m.size && m.ea<ea+size) return UINT32_MAX;
+    }
+    if(g_ngcmio>=GCM_PAGES) return UINT32_MAX;
+    if(io==UINT32_MAX){
+        if(automatic) io=gcm_io_find(GCM_PAGES/2,size);
+        if(io==UINT32_MAX) io=gcm_io_find(0,size);
+    }
+    if(io%GCM_PAGE || io<gcm_cb_size || io>GCM_IO_LIMIT-size) return UINT32_MAX;
+    for(uint32_t n=0;n<size;n+=GCM_PAGE)
+        if(__atomic_load_n(&gcm_pages[(io+n)/GCM_PAGE],__ATOMIC_RELAXED)) return UINT32_MAX;
+    g_gcmio[g_ngcmio++]=(GcmIoMap){ea,io,size};
+    for(uint32_t n=0;n<size;n+=GCM_PAGE){
+        uint64_t page=((uint64_t)(size-n)<<32)|(ea+n);
+        __atomic_store_n(&gcm_pages[(io+n)/GCM_PAGE],page,__ATOMIC_RELEASE);
+    }
     fprintf(stderr,"[GCM] iomap ea=0x%x io=0x%x size=0x%x\n",ea,io,size);
+    return io;
 }
-static void gcm_iomap_del(uint32_t ea, uint32_t io, int by_ea){
-    for(int i=0;i<g_ngcmio;){
-        int hit = by_ea ? (ea>=g_gcmio[i].ea && ea<g_gcmio[i].ea+g_gcmio[i].size)
-                        : (io>=g_gcmio[i].io && io<g_gcmio[i].io+g_gcmio[i].size);
-        if(hit){
-            fprintf(stderr,"[GCM] iounmap ea=0x%x io=0x%x size=0x%x\n",
-                    g_gcmio[i].ea,g_gcmio[i].io,g_gcmio[i].size);
-            g_gcmio[i]=g_gcmio[--g_ngcmio];
-        } else i++;
+static uint32_t gcm_iomap_add(uint32_t ea, uint32_t io, uint32_t size){
+    AcquireSRWLockExclusive(&gcm_map_lock);
+    uint32_t result=gcm_iomap_locked(ea,size,io,0);
+    ReleaseSRWLockExclusive(&gcm_map_lock);
+    if(result==UINT32_MAX)
+        fprintf(stderr,"[GCM] rejected iomap ea=0x%x io=0x%x size=0x%x\n",ea,io,size);
+    return result;
+}
+static uint32_t gcm_addr2off(uint32_t a){
+    if(a-gcm_cb_ea<gcm_cb_size) return a-gcm_cb_ea;
+    if(a-gcm_cfg_local_ea<0xF900000u) return a-gcm_cfg_local_ea;
+    AcquireSRWLockExclusive(&gcm_map_lock);
+    uint32_t result=UINT32_MAX;
+    for(int i=0;i<g_ngcmio;i++){
+        GcmIoMap m=g_gcmio[i];
+        if(a-m.ea<m.size){ result=m.io+(a-m.ea); break; }
     }
+    if(result==UINT32_MAX){
+        uint32_t base=a&~(GCM_PAGE-1u);
+        uint32_t io=gcm_iomap_locked(base,GCM_PAGE,UINT32_MAX,1);
+        if(io!=UINT32_MAX) result=io+(a-base);
+    }
+    ReleaseSRWLockExclusive(&gcm_map_lock);
+    return result;
+}
+static int gcm_iomap_del(uint32_t ea, uint32_t io, int by_ea){
+    AcquireSRWLockExclusive(&gcm_map_lock);
+    int found=0;
+    for(int i=0;i<g_ngcmio;i++){
+        GcmIoMap m=g_gcmio[i];
+        if((by_ea?ea-m.ea:io-m.io)>=m.size) continue;
+        for(uint32_t n=0;n<m.size;n+=GCM_PAGE)
+            __atomic_store_n(&gcm_pages[(m.io+n)/GCM_PAGE],0,__ATOMIC_RELEASE);
+        g_gcmio[i]=g_gcmio[--g_ngcmio];
+        fprintf(stderr,"[GCM] iounmap ea=0x%x io=0x%x size=0x%x\n",m.ea,m.io,m.size);
+        found=1;
+        break;
+    }
+    ReleaseSRWLockExclusive(&gcm_map_lock);
+    return found;
 }
 static uint32_t gcm_flip_handler_opd, gcm_vblank_handler_opd;
 static uint32_t gcm_user_handler_opd;
@@ -3589,10 +3636,12 @@ static void gcm_init(PPUContext* ctx){
     PPU_STW(g_base,gcm_ctrl_ea+0,0);
     PPU_STW(g_base,gcm_ctrl_ea+4,0);
     PPU_STW(g_base,gcm_ctrl_ea+8,0);
-    gcm_io_next=(gcm_cb_size+0xfffffu)&~0xfffffu;
-    if(gcm_io_ea && gcm_io_size){
-        uint32_t io=gcm_io_next; gcm_io_next+=(gcm_io_size+0xfffffu)&~0xfffffu;
-        gcm_iomap_add(gcm_io_ea,io,gcm_io_size);
+    AcquireSRWLockExclusive(&gcm_map_lock);
+    g_ngcmio=0;
+    for(unsigned i=0;i<GCM_PAGES;i++) __atomic_store_n(&gcm_pages[i],0,__ATOMIC_RELEASE);
+    ReleaseSRWLockExclusive(&gcm_map_lock);
+    if(gcm_io_ea && gcm_io_size && gcm_iomap_add(gcm_io_ea,UINT32_MAX,gcm_io_size)==UINT32_MAX){
+        R(3)=GCM_MAP_FAILED; return;
     }
     rsx_init(g_base, gcm_cfg_local_ea, 0xF900000u, gcm_ioff2ea, g_size);
     spu_set_dma_read_hook(rsx_sync_read, gcm_cfg_local_ea,
@@ -3620,19 +3669,19 @@ static int gcm_hle(const char* name, PPUContext* ctx){
     if (IS("cellGcmAddressToOffset")){
         uint32_t a=(uint32_t)R(3),po=(uint32_t)R(4);
         uint32_t off = gcm_addr2off(a);
+        if(off==UINT32_MAX){ R(3)=GCM_MAP_FAILED; return 1; }
         if(po) PPU_STW(g_base,po,off); R(3)=0; return 1; }
     if (IS("cellGcmMapMainMemory")){
         uint32_t a=(uint32_t)R(3),sz=(uint32_t)R(4),po=(uint32_t)R(5);
-        uint32_t io=gcm_io_next; gcm_io_next+=(sz+0xfffffu)&~0xfffffu;
-        gcm_iomap_add(a,io,sz);
+        uint32_t io=gcm_iomap_add(a,UINT32_MAX,sz);
+        if(io==UINT32_MAX){ R(3)=GCM_MAP_FAILED; return 1; }
         if(po) PPU_STW(g_base,po,io); R(3)=0; return 1; }
     if (IS("cellGcmMapEaIoAddress")||IS("cellGcmMapEaIoAddressWithFlags")){
         uint32_t a=(uint32_t)R(3),io=(uint32_t)R(4),sz=(uint32_t)R(5);
-        gcm_iomap_add(a,io,sz);
-        if(io+sz>gcm_io_next) gcm_io_next=(io+sz+0xfffffu)&~0xfffffu;
-        R(3)=0; return 1; }
-    if (IS("cellGcmUnmapEaIoAddress")){ gcm_iomap_del((uint32_t)R(3),0,1); R(3)=0; return 1; }
-    if (IS("cellGcmUnmapIoAddress")){ gcm_iomap_del(0,(uint32_t)R(3),0); R(3)=0; return 1; }
+        R(3)=(io==UINT32_MAX || gcm_iomap_add(a,io,sz)==UINT32_MAX)?GCM_MAP_FAILED:0;
+        return 1; }
+    if (IS("cellGcmUnmapEaIoAddress")){ R(3)=gcm_iomap_del((uint32_t)R(3),0,1)?0:GCM_MAP_FAILED; return 1; }
+    if (IS("cellGcmUnmapIoAddress")){ R(3)=gcm_iomap_del(0,(uint32_t)R(3),0)?0:GCM_MAP_FAILED; return 1; }
     if (IS("cellGcmGetTiledPitchSize")){ R(3)=R(3); return 1; }
     if (IS("cellGcmSetUserHandler")){ gcm_user_handler_opd=(uint32_t)R(3); R(3)=0; return 1; }
     if (IS("cellGcmSetFlipHandler")){ gcm_flip_handler_opd=(uint32_t)R(3); R(3)=0; return 1; }
@@ -6456,9 +6505,11 @@ static void sc_hle(const char* dir){
     for(int i=0;i<256;i++) if(g_fsfd[i].used)
         fprintf(f,"  fd=%-3d %-6s %s\n",i,g_fsfd[i].is_dir?"dir":"file",g_fsfd[i].name);
     fprintf(f,"\n== GCM io map (EA <-> RSX io offset) ==\n");
+    AcquireSRWLockShared(&gcm_map_lock);
     for(int i=0;i<g_ngcmio;i++)
         fprintf(f,"  ea=0x%08x io=0x%08x size=0x%x\n",
                 g_gcmio[i].ea,g_gcmio[i].io,g_gcmio[i].size);
+    ReleaseSRWLockShared(&gcm_map_lock);
     fclose(f);
 }
 
