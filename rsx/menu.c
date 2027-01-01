@@ -58,7 +58,6 @@ static const Row graphics_rows[] = {
     {"Frame Rate Limit", SETTING_FRAME_RATE, LIST(rates), "Set the highest frame rate the game may reach.\nThe original game runs at 30."},
     {"Anisotropic Filtering", SETTING_ANISOTROPY, LIST(filters), "Keep the ground sharp when seen from a low angle."},
     {"Show Frame Rate", SETTING_SHOW_FPS, LIST(off_on), "Display the frame rate in the upper right corner."},
-    {"Heat Blur", SETTING_HEAT_BLUR, LIST(off_on), "Show the heat distortion effect behind aircraft engines.\nTurn this off to disable heat shimmer immediately."},
 };
 static const Row vr_rows[] = {
     {"VR Mode", SETTING_VR, LIST(off_on), "Play with a VR headset.\nConnect the headset before starting the game."},
@@ -73,6 +72,7 @@ static const Row game_rows[] = {
      "Applies when the next mission timer starts.\nUse the same setting as other players."},
     {"Disable Camera Shake", SETTING_NO_CAMERA_SHAKE, LIST(off_on),
      "Disable flight camera shake in desktop mode.\nApplies immediately without restarting."},
+    {"Heat Blur", SETTING_HEAT_BLUR, LIST(off_on), "Show the heat distortion effect behind aircraft engines.\nTurn this off to disable heat shimmer immediately."},
     {"Ignore Penalty Filter", SETTING_IGNORE_PENALTY_FILTER, LIST(off_on),
      "Search across all penalty ranks on the next search.\nDoes not change your rank or hosted room."},
     {"Allow Room Rejoin", SETTING_ALLOW_ROOM_REJOIN, LIST(off_on),

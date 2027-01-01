@@ -121,6 +121,7 @@ A few settings in `config.ini`:
 | `[Game] OelDebug` | Enable OEL debug script callbacks (default 1). Set to 0 to use the original checks |
 | `[Game] CampaignCleared` | Report eight campaign clears and both completion flags to scripts (default 1). Set to 0 for actual progress. This does not grant rewards |
 | `[Game] LongMissions` | F4 > Game > 30-Minute Missions. Off (0) by default. Changes apply when the next mission timer initializes. Use the same value on all clients |
+| `[Game] HeatBlur` | F4 > Game > Heat Blur. `1` (default) shows the aircraft exhaust heat distortion effect. Set to `0` to disable it immediately |
 | `[Game] IgnorePenaltyFilter` | F4 > Game > Ignore Penalty Filter. On (1) by default. The next room search includes all penalty ranks. Set to 0 to restore the game's filter. Your rank and hosted room attributes stay unchanged. |
 | `[Game] AllowRoomRejoin` | F4 > Game > Allow Room Rejoin. On (1) by default. Leaving a room no longer adds it to the local exclusion list. Existing entries expire normally. Set to 0 to resume recording departures. |
 | `[Audio] Volume` | Master volume, default `1.0` |
@@ -131,7 +132,6 @@ A few settings in `config.ini`:
 | `[Video] FrameRateLimit` | Rendered frames per second, from `30` to `240`. Defaults to `30`, which uses the original pacing |
 | `[Video] AnisotropicFiltering` | `1` (off) to `16`. Higher values keep the ground sharp when seen from a low angle |
 | `[Video] ShowFps` | `1` displays the frame rate in the upper right corner |
-| `[Video] HeatBlur` | F4 > Graphics > Heat Blur. `1` (default) shows the aircraft exhaust heat distortion effect. Set to `0` to disable it immediately |
 | `[Video] PrepareShaders` | `1` prepares the game's shaders in the background and remembers the ones used in earlier sessions. This is the default. `0` turns both off |
 | `[Modding] TextureReplacements` | `1` uses the textures in the `mods` folder. This is the default. See [Texture replacement](#texture-replacement) |
 | `[Modding] DumpTextures` | `1` saves every texture the game uses to `dump\textures`. Defaults to `0` |
