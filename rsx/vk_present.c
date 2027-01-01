@@ -649,6 +649,7 @@ void rsxvk_audio_ratio(float ratio){ if(g_aout) SDL_SetAudioStreamFrequencyRatio
 void rsxvk_audio_clear(void){ if(g_aout) SDL_ClearAudioStream(g_aout); }
 
 static void menu_key(const SDL_KeyboardEvent* e){
+    if(!rsxvk_has_focus() || menu_keyboard_event(e->key,e->repeat)) return;
     int moves=0, input=-1;
     switch(e->key){
     case SDLK_F4: if(!(e->mod&SDL_KMOD_ALT)) input=MENU_TOGGLE; break;
@@ -683,6 +684,7 @@ static void pump_events(void){
             xr_close();
             fprintf(stderr,"[RSXVK] window closed, exiting\n");
             exit(0);
+        case SDL_EVENT_WINDOW_FOCUS_LOST: menu_cancel_binding(); break;
         case SDL_EVENT_KEY_DOWN: menu_key(&e.key); break;
         case SDL_EVENT_MOUSE_MOTION: menu_mouse(e.motion.x,e.motion.y,0); break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:

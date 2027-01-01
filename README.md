@@ -112,6 +112,10 @@ Controllers work through XInput and SDL3, so Xbox pads and a DualShock 4 both wo
 
 Press F4 to open the settings menu. It changes the display mode, vertical sync, resolution, frame rate limit, anisotropic filtering, VR settings, the mission timer and texture replacement while the game runs, and saves them to `config.ini` when you close it. Use the arrow keys, the mouse or a controller. The game keeps running behind the menu but does not receive your input.
 
+Open **F4 > Keyboard** to remap gameplay controls. Select a slot with the arrow keys and press Enter, or click it, then press a key. Esc cancels capture. Delete or right-click clears a slot. Confirm **Restore default keys** twice to reset the keyboard. Close the menu to save. Menu navigation and function keys stay fixed.
+
+In `config.ini`, the `[Keyboard]` section accepts two alternatives per action. For example, `Cross = Z, Space` accepts either key. Blank or invalid values use the original mapping. Use `None` to unbind an action. The default L3 and R3 keys are unbound. See `config.example.ini` for the key names.
+
 A few settings in `config.ini`:
 
 | Setting | Effect |

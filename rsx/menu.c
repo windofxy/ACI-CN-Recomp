@@ -1,4 +1,6 @@
 #include "menu.h"
+#include "keyboard.h"
+#include <SDL3/SDL_keycode.h>
 #include "settings.h"
 #include "tex_decode.h"
 #include "texmods.h"
@@ -88,7 +90,7 @@ static const Row texture_rows[] = {
 };
 static const Page pages[] = {
     {"Graphics", LIST(graphics_rows)}, {"VR", LIST(vr_rows)}, {"Game", LIST(game_rows)},
-    {"Textures", LIST(texture_rows)}
+    {"Textures", LIST(texture_rows)}, {"Keyboard", NULL, KEY_ACTIONS + 1}
 };
 enum { PAGE_COUNT = sizeof pages / sizeof *pages };
 
@@ -136,6 +138,52 @@ static int browsing, cell, grid_top;
 static unsigned textures_seen;
 static ULONGLONG notice_until;
 
+enum { KEY_ROWS = KEY_ACTIONS / 2 };
+static const float KEY_STEP = 548, KEY_WIDTH = 540, KEY_ROW = 29, KEY_LABEL = 234;
+static int key_slot, capturing, invalid_key, confirm_reset;
+
+static int keyboard_page(void) { return pages[page].rows == NULL; }
+
+void menu_cancel_binding(void)
+{
+    if (capturing || confirm_reset) revision++;
+    capturing = invalid_key = confirm_reset = 0;
+}
+
+int menu_keyboard_event(uint32_t key, int repeat)
+{
+    if (!menu_is_open() || !keyboard_page() || key == SDLK_F4) return 0;
+    int action = selected[page];
+    if (action == KEY_ACTIONS) return 0;
+    if (key == SDLK_DELETE) {
+        if (!repeat) {
+            keyboard_bind(action, key_slot, 0);
+            menu_cancel_binding();
+            revision++;
+        }
+        return 1;
+    }
+    if (!capturing) return 0;
+    if (repeat) return 1;
+    if (key == SDLK_ESCAPE || keyboard_bind(action, key_slot, key)) menu_cancel_binding();
+    else {
+        invalid_key = 1;
+        revision++;
+    }
+    return 1;
+}
+
+static void keyboard_select(void)
+{
+    if (selected[page] < KEY_ACTIONS) capturing = 1;
+    else if (!confirm_reset) confirm_reset = 1;
+    else {
+        keyboard_reset();
+        confirm_reset = 0;
+    }
+    revision++;
+}
+
 static const Row* current_row(void)
 {
     return &pages[page].rows[selected[page]];
@@ -162,6 +210,7 @@ static void open_menu(int open)
         revision++;
         return;
     }
+    menu_cancel_binding();
     save_failed = browsing = 0;
     InterlockedExchange(&pad_events, 0);
     InterlockedExchange(&is_open, open);
@@ -241,6 +290,32 @@ void menu_input(MenuInput input)
         browser_input(input);
         return;
     }
+    if (keyboard_page()) {
+        if (capturing) {
+            if (input == MENU_CLOSE) menu_cancel_binding();
+            return;
+        }
+        if (input == MENU_SELECT) { keyboard_select(); return; }
+        if (confirm_reset) {
+            menu_cancel_binding();
+            if (input == MENU_CLOSE) return;
+        }
+        int i = selected[page];
+        if (input == MENU_UP || input == MENU_DOWN) {
+            int step = input == MENU_DOWN ? 1 : -1;
+            selected[page] = (i + step + KEY_ACTIONS + 1) % (KEY_ACTIONS + 1);
+            revision++;
+            return;
+        }
+        if (input == MENU_LEFT || input == MENU_RIGHT) {
+            if (i == KEY_ACTIONS) return;
+            int column = (i / KEY_ROWS * 2 + key_slot + (input == MENU_RIGHT ? 1 : 3)) % 4;
+            selected[page] = column / 2 * KEY_ROWS + i % KEY_ROWS;
+            key_slot = column % 2;
+            revision++;
+            return;
+        }
+    }
     int count = pages[page].count;
     revision++;
     switch (input) {
@@ -303,7 +378,7 @@ static void browser_pointer(float x, float y, int click)
 
 void menu_wheel(int direction)
 {
-    if (browsing) menu_input(direction > 0 ? MENU_UP : MENU_DOWN);
+    if (browsing || keyboard_page()) menu_input(direction > 0 ? MENU_UP : MENU_DOWN);
     else menu_input(direction > 0 ? MENU_RIGHT : MENU_LEFT);
 }
 
@@ -311,6 +386,35 @@ void menu_pointer(float x, float y, int click)
 {
     if (menu_is_open() && browsing) {
         browser_pointer(x, y, click);
+        return;
+    }
+    if (menu_is_open() && keyboard_page()) {
+        if (capturing) {
+            if (click < 0) menu_cancel_binding();
+            return;
+        }
+        float top = LIST_Y + HEADER_H;
+        if (x < LIST_X || x >= LIST_X + KEY_STEP + KEY_WIDTH || y < LIST_Y) return;
+        if (y < top) {
+            if (click > 0 && x < LIST_X + 170) menu_input(MENU_PREVIOUS);
+            if (click > 0 && x > LIST_X + KEY_STEP + KEY_WIDTH - 170) menu_input(MENU_NEXT);
+            return;
+        }
+        int col = x >= LIST_X + KEY_STEP;
+        float local = x - LIST_X - col * KEY_STEP;
+        if (local >= KEY_WIDTH || y >= top + KEY_ROW * (KEY_ROWS + 1)) return;
+        int row = (int)((y - top) / KEY_ROW);
+        if (row == KEY_ROWS && !col) return;
+        int i = col * KEY_ROWS + row;
+        int slot = i < KEY_ACTIONS && local >= (KEY_LABEL + KEY_WIDTH) / 2;
+        if (selected[page] != i || key_slot != slot) {
+            menu_cancel_binding();
+            selected[page] = i;
+            key_slot = slot;
+            revision++;
+        }
+        if (click > 0) keyboard_select();
+        else if (click < 0) menu_keyboard_event(SDLK_DELETE, 0);
         return;
     }
     if (!menu_is_open() || x < LIST_X || x >= LIST_X + LIST_W || y < LIST_Y) return;
@@ -586,6 +690,70 @@ static const char* value_text(const Row* row, char* buffer, size_t capacity)
     return buffer;
 }
 
+static void draw_keyboard(Canvas* c)
+{
+    float width = KEY_STEP + KEY_WIDTH, right = LIST_X + width;
+    float top = LIST_Y + HEADER_H, header = LIST_Y + HEADER_H / 2;
+    float slot_width = (KEY_WIDTH - KEY_LABEL) / 2;
+    box(c, LIST_X, 55, width, 31, title_fill);
+    write_text(c, FONT_ROW, LIST_X + 8, 70, ALIGN_LEFT, text_color, "[ SETTINGS ]");
+    write_text(c, FONT_BODY, right - 10, 70, ALIGN_RIGHT, prompt_text, "F4   Save and close");
+    box(c, LIST_X, LIST_Y, width, HEADER_H, title_fill);
+    arrow(c, LIST_X + 13, header, -1, text_color);
+    arrow(c, right - 13, header, 1, text_color);
+    write_text(c, FONT_BODY, LIST_X + 30, header, ALIGN_LEFT, prompt_text, "Q  /  L1");
+    write_text(c, FONT_BODY, right - 30, header, ALIGN_RIGHT, prompt_text, "E  /  R1");
+    write_text(c, FONT_ROW, LIST_X + width / 2, header, ALIGN_CENTER, selected_text, "Keyboard");
+    for (int col = 0; col < 2; col++) {
+        float x = LIST_X + col * KEY_STEP;
+        box(c, x, top, KEY_WIDTH, KEY_ROW * KEY_ROWS, list_fill);
+        for (int row = 0; row < KEY_ROWS; row++) {
+            int i = col * KEY_ROWS + row, active = i == selected[page];
+            float y = top + row * KEY_ROW, middle = y + KEY_ROW / 2;
+            if (active) {
+                row_mark(c, x + 8, middle - 6, selected_text);
+                box(c, x + KEY_LABEL + slot_width * key_slot, y, slot_width, KEY_ROW, highlight);
+            }
+            write_text(c, FONT_BODY, x + 24, middle, ALIGN_LEFT, active ? selected_text : text_color, keyboard_label(i));
+            for (int slot = 0; slot < KEY_SLOTS; slot++) {
+                int chosen = active && slot == key_slot;
+                const char* name = keyboard_name(i, slot);
+                int empty = !strcmp(name, "None");
+                write_text(c, FONT_BODY, x + KEY_LABEL + slot_width * (slot + 0.5f), middle, ALIGN_CENTER,
+                           chosen ? selected_text : empty ? dim_text : text_color,
+                           chosen && capturing ? "Press a key" : empty ? "-" : name);
+            }
+        }
+    }
+    float bottom = top + KEY_ROWS * KEY_ROW;
+    box(c, LIST_X + KEY_STEP, bottom, KEY_WIDTH, KEY_ROW, selected[page] == KEY_ACTIONS ? highlight : title_fill);
+    write_text(c, FONT_BODY, LIST_X + KEY_STEP + KEY_WIDTH / 2, bottom + KEY_ROW / 2, ALIGN_CENTER, selected_text,
+               confirm_reset ? "Confirm reset of all keys" : "Restore default keys");
+    box(c, LIST_X, 516, width, 83, help_fill);
+    write_text(c, FONT_BODY, LIST_X + 12, 538, ALIGN_LEFT, text_color, capturing ?
+               "Press a key to bind it. Esc cancels. Delete clears this binding." :
+               "Choose either key with the arrows. Press Enter or click to bind. Delete or right-click clears a key.");
+    const char* hint = "Either key activates the action. Menu controls stay the same.";
+    char conflict[128];
+    if (!capturing && selected[page] < KEY_ACTIONS) {
+        const char* key = keyboard_name(selected[page], key_slot);
+        if (strcmp(key, "None")) {
+            for (int i = 0; i < KEY_ACTIONS; i++) {
+                if (i == selected[page]) continue;
+                if (!strcmp(key, keyboard_name(i, 0)) || !strcmp(key, keyboard_name(i, 1))) {
+                    snprintf(conflict, sizeof conflict, "%s is also assigned to %s. Both actions will trigger.", key, keyboard_label(i));
+                    hint = conflict;
+                    break;
+                }
+            }
+        }
+    }
+    if (confirm_reset) hint = "Press Enter again to reset all keyboard bindings. Esc cancels.";
+    if (invalid_key) hint = "Reserved or unsupported key. Try another key.";
+    if (save_failed) hint = "Could not save config.ini. Close again to continue without saving.";
+    write_text(c, FONT_BODY, LIST_X + 12, 572, ALIGN_LEFT, save_failed || invalid_key || hint == conflict ? amber : prompt_text, hint);
+}
+
 static void draw_menu(Canvas* c)
 {
     const float right = LIST_X + LIST_W;
@@ -790,6 +958,7 @@ const MenuImage* menu_image(MenuTarget target, int height)
     if (c->pixels && c->scale == scale && drawn[target] == revision) return &c->image;
     if (!prepare(c, 1280, 720, scale, 0x55000000)) return NULL;
     if (browsing) draw_browser(c);
+    else if (keyboard_page()) draw_keyboard(c);
     else draw_menu(c);
     finish(c, 0, 0);
     drawn[target] = revision;

@@ -1,5 +1,6 @@
 #include "settings.h"
 #include "config.h"
+#include "keyboard.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -108,7 +109,7 @@ int settings_save(void)
 {
     ensure_loaded();
     static char text[SETTING_COUNT][32];
-    ConfigChange changes[SETTING_COUNT];
+    ConfigChange changes[SETTING_COUNT + KEY_ACTIONS];
     int saved[SETTING_COUNT];
     size_t count = 0;
     for (int i = 0; i < SETTING_COUNT; i++) {
@@ -124,8 +125,10 @@ int settings_save(void)
         }
         changes[count++] = (ConfigChange){entry->section, entry->key, text[i]};
     }
+    count += keyboard_changes(changes + count);
     if (!count) return 1;
     if (!config_store(changes, count)) return 0;
+    keyboard_saved();
     memcpy(stored, saved, sizeof stored);
     return 1;
 }

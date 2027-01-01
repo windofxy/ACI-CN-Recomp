@@ -99,6 +99,7 @@ add_executable(game
   ../rsx/hprof.c
   ../rsx/vk_present.c
   ../rsx/menu.c
+  ../rsx/keyboard.c
   ../rsx/overlay.c
   ../rsx/vr.c
   ../rsx/xr.c
@@ -332,6 +333,7 @@ add_executable(rsxreplay
   ../rsx/gcm_decode.c
   ../rsx/vk_present.c
   ../rsx/menu.c
+  ../rsx/keyboard.c
   ../rsx/overlay.c
   ../rsx/vr.c
   ../rsx/xr.c
@@ -352,7 +354,7 @@ target_include_directories(rsxreplay PRIVATE "$ENV{VULKAN_SDK}/Include"
 set_property(SOURCE
   ../rsx/capture.c ../rsx/fp_spirv.c ../rsx/gcm_decode.c ../rsx/hprof.c
   ../rsx/ptrace.c ../rsx/replay_main.c ../rsx/statecap.c ../rsx/vk_draw.c
-  ../rsx/vk_present.c ../rsx/vp_spirv.c ../rsx/texmods.c ../rsx/menu.c ../rsx/overlay.c ../rsx/xr.c
+  ../rsx/vk_present.c ../rsx/vp_spirv.c ../rsx/texmods.c ../rsx/menu.c ../rsx/keyboard.c ../rsx/overlay.c ../rsx/xr.c
   APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(rsxreplay PRIVATE "$ENV{VULKAN_SDK}/Lib/vulkan-1.lib"
   "${RSX_SDL3_ROOT}/lib/x64/SDL3.lib" user32 gdi32 advapi32)

@@ -16,6 +16,8 @@ typedef struct {
 void menu_init(void);
 int menu_is_open(void);
 void menu_input(MenuInput input);
+int menu_keyboard_event(uint32_t key, int repeat);
+void menu_cancel_binding(void);
 void menu_pad_input(uint16_t d1, uint16_t d2, int stick_x, int stick_y);
 void menu_update(void);
 void menu_pointer(float x, float y, int click);
