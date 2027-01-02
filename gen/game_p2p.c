@@ -60,7 +60,7 @@ static uint32_t local_ip, public_ip, serial;
 static uint16_t public_port;
 static struct { uint32_t id, handler, arg, extended, ext_arg; } sig;
 static SignalEvent events[256];
-static unsigned head, queued;
+static unsigned head, queued, session_epoch;
 
 static void notify(Peer* p, unsigned code, uint32_t error)
 {
@@ -216,14 +216,32 @@ int p2p_room_live(void)
     return live;
 }
 
+// Drop the old session's routes and streams, but leave guest-owned
+// descriptors allocated until socketclose. Pending accepts have no owner.
+static void retire_session(void)
+{
+    ++session_epoch;
+    reset_room(1);
+    for (unsigned i = 0; i < CHANNELS; i++) {
+        Channel* c = &channels[i];
+        Stream* stream = c->stream;
+        if (!stream || stream->state == LISTENING || stream->state == IDLE) continue;
+        if (stream->listener) {
+            free(stream);
+            *c = (Channel){0};
+        } else {
+            stream->state = CLOSED;
+            stream->received = stream->pending = stream->flight = 0;
+        }
+    }
+}
+
 static void stop_locked(void)
 {
     for (unsigned i = 0; i < MAX_PEERS; i++)
         if (peers[i].id) fprintf(stderr, "[P2P] t=%llu stop member=%u last_rx=%llu\n",
                                  GetTickCount64(), peers[i].id, peers[i].last_rx);
-    reset_room(1);
-    for (int i=0; i<CHANNELS; i++) free(channels[i].stream);
-    memset(channels, 0, sizeof(channels));
+    retire_session();
     if (udp != INVALID_SOCKET) closesocket(udp);
     if (loop_udp != INVALID_SOCKET) closesocket(loop_udp);
     loop_udp = udp = INVALID_SOCKET;
@@ -256,10 +274,13 @@ void p2p_start(uintptr_t tcp, uint64_t user, const char* npid)
     if (udp != INVALID_SOCKET) {
         if (server.sin_addr.s_addr == remote.sin_addr.s_addr && local_ip == local.sin_addr.s_addr &&
             !strcmp(self, npid) && !memcmp(registration + 1, &user, 8)) {
-            // Re-register the same mapping without discarding virtual sockets or stream buffers.
-            next_registration = registered = 0;
+            // A fresh login has no authenticated room membership. Keep the
+            // UDP binding, never carry a previous session's streams into it.
+            retire_session();
+            local_ip = local.sin_addr.s_addr;
+            next_registration = 0;
             tick();
-            fprintf(stderr, "[P2P] t=%llu reused UDP mapping, room membership unverified.\n", GetTickCount64());
+            fprintf(stderr, "[P2P] t=%llu reused UDP socket, retired old room routes.\n", GetTickCount64());
             goto done;
         }
         fprintf(stderr, "[P2P] t=%llu stop reason=endpoint-or-account-changed\n", GetTickCount64());
@@ -802,6 +823,7 @@ static void write_address(uint8_t* b, uint32_t at, struct sockaddr_in addr, uint
 
 static int select_ports(PPUContext* ctx, uint8_t* b, uint64_t size)
 {
+    unsigned epoch = session_epoch;
     uint32_t nfds = ARG(3), timeout = ARG(7);
     if (nfds > 1024 || (timeout && !VALID(timeout, 16))) return -22;
     unsigned bytes = ((nfds + 31) / 32) * 4;
@@ -844,6 +866,7 @@ static int select_ports(PPUContext* ctx, uint8_t* b, uint64_t size)
         ReleaseSRWLockExclusive(&guard);
         Sleep(1);
         AcquireSRWLockExclusive(&guard);
+        if (epoch != session_epoch) return -54;
     }
 }
 
@@ -1012,6 +1035,7 @@ static int socket_call(const char* name, PPUContext* ctx, uint8_t* b, uint64_t s
         return rc < 0 ? -35 : rc - 6;
     }
     if (!IS("recvfrom")) return -45;
+    unsigned epoch = session_epoch;
     if (remote && (!VALID(remote, 16) || !VALID(alen, 4) || PPU_LW(b, alen) < 16)) return -22;
     for (;;) {
         tick();
@@ -1020,6 +1044,7 @@ static int socket_call(const char* name, PPUContext* ctx, uint8_t* b, uint64_t s
         ReleaseSRWLockExclusive(&guard);
         Sleep(1);
         AcquireSRWLockExclusive(&guard);
+        if (epoch != session_epoch) return -54;
         if (!c->open || udp == INVALID_SOCKET) return -9;
     }
     Packet* p = c->head;

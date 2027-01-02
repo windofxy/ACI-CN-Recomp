@@ -54,7 +54,8 @@ typedef struct {
     uint32_t signal_callback, signal_argument;
     uint16_t app_request_id;
     uint64_t room;
-    unsigned server_count;
+    unsigned server_count, generation;
+    int restart;
     uint32_t sole_world;
     RpcnJob* discovery;
     char title[12], npid[RPCN_NPID_SIZE];
@@ -174,7 +175,55 @@ static void clear_context(void)
     for (unsigned i = 0; i < MAX_REQUESTS; i++) clear_request(&requests[i]);
     p2p_reset();
     end_room();
+    memset(members_cache, 0, sizeof(members_cache));
     context = (Context){0};
+}
+
+static uint32_t start_discovery(void)
+{
+    unsigned generation;
+    RpcnProfile profile;
+    if (rpcn_session(&generation) != RPCN_ONLINE || !rpcn_profile(&profile) ||
+        strcmp(context.npid, profile.npid)) return SIGNED_OUT;
+    context.discovery = rpcn_submit_session(generation, SERVER_LIST, context.title, 12, 3 + 2 * MAX_SERVERS);
+    if (!context.discovery) return SIGNED_OUT;
+    context.generation = generation;
+    context.started = 2;
+    context.restart = 0;
+    return 0;
+}
+
+// A successful login is a new RPCN session even when the guest missed the
+// entire reconnect interval. Only rediscover servers, never replay room work.
+static void check_session(void)
+{
+    if (!context.id) return;
+    unsigned generation;
+    enum RpcnStatus state = rpcn_session(&generation);
+    if (state == RPCN_FAILED) context.restart = 0;
+    if (!context.started) return;
+    if (state == RPCN_ONLINE && generation == context.generation) return;
+    if (state == RPCN_RECONNECTING && context.started == 1 &&
+        context.room && p2p_room_live()) return;
+
+    fprintf(stderr, "[NP2] t=%llu retiring ctx=%u gen=%u room=%llu state=%d\n",
+            GetTickCount64(), context.id, context.generation, context.room, state);
+    rpcn_job_release(context.discovery);
+    context.discovery = NULL;
+    for (unsigned i = 0; i < MAX_REQUESTS; i++) {
+        Request* req = &requests[i];
+        if (!req->used || req->delivered) continue;
+        rpcn_job_release(req->job);
+        req->job = NULL;
+        if (!req->event.error) req->event.error = CONNECTION_CLOSED;
+    }
+    end_room();
+    memset(members_cache, 0, sizeof(members_cache));
+    context.server_count = context.sole_world = 0;
+    context.context_event = context.started == 2 ? 0x6f01 : 0x6f03;
+    context.context_error = CONNECTION_CLOSED;
+    context.restart = state == RPCN_RECONNECTING || state == RPCN_ONLINE;
+    context.started = 0;
 }
 
 static int finish_discovery(int wait)
@@ -844,8 +893,12 @@ static uint32_t submit(const Operation* op, Guest g, uint32_t p, uint32_t opt, u
 {
     if (!range(g.size, p, op->size) || (out && !range(g.size, out, 4)) ||
         (opt && !range(g.size, opt, 16))) return INVALID;
+    // Do not let a delayed leave/update mutate a different room after rediscovery.
+    if ((op->command == LEAVE_ROOM || op->command == SET_INTERNAL ||
+         op->command == SET_MEMBER || op->command == SET_EXTERNAL) &&
+        (!context.room || quad(g, p) != context.room)) return 0x80022336;
     if (rpcn_status() != RPCN_ONLINE) {
-        if (op->command == LEAVE_ROOM && context.room && quad(g, p) == context.room) {
+        if (op->command == LEAVE_ROOM) {
             end_room();
             p2p_reset();
             memset(members_cache, 0, sizeof(members_cache));
@@ -884,8 +937,12 @@ static uint32_t submit(const Operation* op, Guest g, uint32_t p, uint32_t opt, u
     }
     RpcnJob* job = NULL;
     if (command != SERVER_INFO) {
-        job = rpcn_submit(command, packet, bytes, REPLY_CAP);
-        if (!job) return rpcn_status() == RPCN_ONLINE ? 0x80022301 : SIGNED_OUT;
+        job = rpcn_submit_session(context.generation, command, packet, bytes, REPLY_CAP);
+        if (!job) {
+            unsigned generation;
+            return rpcn_session(&generation) == RPCN_ONLINE && generation == context.generation ?
+                   0x80022301 : SIGNED_OUT;
+        }
     }
     uint16_t app_id = opt ? half(g, opt + 12) : context.app_request_id;
     uint32_t request_id = (uint32_t)app_id << 16 | (next_request++ & 0xffffu);
@@ -976,10 +1033,7 @@ static uint32_t matching_call(const char* name, PPUContext* ctx, Guest g)
     }
     if (IS("ContextStartAsync")) {
         if (context.started) return 0x80022307;
-        context.discovery = rpcn_submit(SERVER_LIST, context.title, 12, 3 + 2 * MAX_SERVERS);
-        if (!context.discovery) return SIGNED_OUT;
-        context.started = 2;
-        return 0;
+        return start_discovery();
     }
     if (IS("ContextStop")) {
         rpcn_job_release(context.discovery);
@@ -990,8 +1044,12 @@ static uint32_t matching_call(const char* name, PPUContext* ctx, Guest g)
         context.started = 0;
         context.server_count = 0;
         context.sole_world = 0;
-        context.context_event = 0x6f03;
-        context.context_error = 0;
+        if (!context.restart) {
+            context.context_event = 0x6f03;
+            context.context_error = 0;
+        }
+        context.restart = 0;
+        memset(members_cache, 0, sizeof(members_cache));
         for (unsigned i = 0; i < MAX_REQUESTS; i++) clear_request(&requests[i]);
         return 0;
     }
@@ -1047,7 +1105,7 @@ static uint32_t matching_call(const char* name, PPUContext* ctx, Guest g)
             if (ARG(8)) PPU_STH(g.base, ARG(8), peer.port);
             return found ? 0 : 0x8002a80e;
         }
-        if (!found) return 0x8002a80e;
+        if (!found || !peer.status) return 0x8002a80e;
         uint32_t out = ARG(7), code = ARG(6);
         if (!range(g.size, out, 36)) return INVALID;
         if (code == 1) PPU_STW(g.base, out, peer.rtt);
@@ -1082,6 +1140,7 @@ int game_matching_hle(const char* name, PPUContext* ctx, uint8_t* base, uint64_t
     static const char prefix[] = "sceNpMatching2";
     if (!rpcn_enabled() || strncmp(name, prefix, sizeof(prefix) - 1)) return 0;
     AcquireSRWLockExclusive(&lock);
+    check_session();
     ctx->r[3] = (uint64_t)(int64_t)(int32_t)matching_call(name + sizeof(prefix) - 1, ctx,
                                                         (Guest){base, size});
     if ((int32_t)ctx->r[3]<0) fprintf(stderr,"[NP2] %s failed %08x.\n",name,(uint32_t)ctx->r[3]);
@@ -1159,23 +1218,16 @@ static int room_notification(MatchingEvent* event)
 int game_matching_poll(MatchingEvent* event)
 {
     AcquireSRWLockExclusive(&lock);
-    if (context.discovery) finish_discovery(0);
-    enum RpcnStatus session = rpcn_status();
-    // Keep local member lookups and peer events available during the bounded
-    // control reconnect. submit still rejects new RPCN work offline.
-    int lost = session == RPCN_FAILED ||
-        (session == RPCN_RECONNECTING && (!context.room || !p2p_room_live()));
-    if (context.started == 1 && lost) {
-        fprintf(stderr, "[NP2] t=%llu ctx=%u control lost state=%d room=%llu\n",
-                GetTickCount64(), context.id, session, context.room);
-        context.started = 0;
-        context.server_count = 0;
-        context.sole_world = 0;
-        end_room();
-        memset(members_cache, 0, sizeof(members_cache));
-        context.context_event = 0x6f03;
-        context.context_error = CONNECTION_CLOSED;
+    check_session();
+    if (!context.context_event && context.restart && rpcn_status() == RPCN_ONLINE) {
+        uint32_t error = start_discovery();
+        if (error) {
+            context.restart = 0;
+            context.context_event = 0x6f01;
+            context.context_error = error;
+        }
     }
+    if (!context.context_event && context.discovery) finish_discovery(0);
     if (context.context_event) {
         *event = (MatchingEvent){.callback = context.callback, .argument = context.argument,
             .context = context.id, .event = context.context_event,
@@ -1219,7 +1271,7 @@ int game_matching_poll(MatchingEvent* event)
         ReleaseSRWLockExclusive(&lock);
         return 1;
     }
-    int ready = room_notification(event);
+    int ready = context.started == 1 && room_notification(event);
     if (!ready && context.room && context.signal_callback) {
         uint16_t member;
         uint32_t error;

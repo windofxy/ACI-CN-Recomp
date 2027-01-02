@@ -51,6 +51,7 @@ typedef struct {
 static SRWLOCK session_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE session_ready = CONDITION_VARIABLE_INIT;
 static enum RpcnStatus status;
+static unsigned online_generation;
 static RpcnProfile profile;
 static uint64_t time_at_sync, clock_at_sync;
 static struct {
@@ -104,6 +105,13 @@ void rpcn_job_release(RpcnJob* job)
 
 RpcnJob* rpcn_submit(unsigned command, const void* body, size_t size, size_t reply_capacity)
 {
+    return rpcn_submit_session(0, command, body, size, reply_capacity);
+}
+
+// Check the session and enqueue under one lock. A relogin between a room
+// lookup and this call must not send the old room's writes on a new socket.
+RpcnJob* rpcn_submit_session(unsigned generation, unsigned command, const void* body, size_t size, size_t reply_capacity)
+{
     if (size > RPCN_BODY_MAX || reply_capacity > RPCN_BODY_MAX) return NULL;
     RpcnJob* job = malloc(sizeof(*job) + size + reply_capacity);
     if (!job) return NULL;
@@ -112,7 +120,7 @@ RpcnJob* rpcn_submit(unsigned command, const void* body, size_t size, size_t rep
     memcpy(job->bytes, body, size);
 
     AcquireSRWLockExclusive(&session_lock);
-    if (status != RPCN_ONLINE) {
+    if (status != RPCN_ONLINE || (generation && generation != online_generation)) {
         ReleaseSRWLockExclusive(&session_lock);
         free(job);
         return NULL;
@@ -885,6 +893,7 @@ static int run_session(const RpcnConfig* cfg, ULONGLONG retry_until)
     p2p_start(conn.socket, conn.user, info.npid);
     AcquireSRWLockExclusive(&session_lock);
     profile = info;
+    online_generation = conn.generation;
     status = RPCN_ONLINE;
     signed_in = 1;
     ReleaseSRWLockExclusive(&session_lock);
@@ -1068,7 +1077,13 @@ void rpcn_start(void)
 
 enum RpcnStatus rpcn_status(void)
 {
+    return rpcn_session(NULL);
+}
+
+enum RpcnStatus rpcn_session(unsigned* generation)
+{
     AcquireSRWLockShared(&session_lock);
+    if (generation) *generation = online_generation;
     enum RpcnStatus result = status;
     ReleaseSRWLockShared(&session_lock);
     return result;
