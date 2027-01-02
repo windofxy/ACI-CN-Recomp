@@ -139,7 +139,7 @@ static unsigned textures_seen;
 static ULONGLONG notice_until;
 
 enum { KEY_ROWS = KEY_ACTIONS / 2 };
-static const float KEY_STEP = 548, KEY_WIDTH = 540, KEY_ROW = 29, KEY_LABEL = 234;
+static const float KEY_ROW = 28, KEY_LABEL = 200;
 static int key_slot, capturing, invalid_key, confirm_reset;
 
 static int keyboard_page(void) { return pages[page].rows == NULL; }
@@ -302,8 +302,18 @@ void menu_input(MenuInput input)
         }
         int i = selected[page];
         if (input == MENU_UP || input == MENU_DOWN) {
-            int step = input == MENU_DOWN ? 1 : -1;
-            selected[page] = (i + step + KEY_ACTIONS + 1) % (KEY_ACTIONS + 1);
+            if (input == MENU_DOWN) {
+                if (i == KEY_ROWS - 1) i = KEY_ACTIONS;
+                else if (i == KEY_ACTIONS) i = KEY_ROWS;
+                else if (i == KEY_ACTIONS - 1) i = 0;
+                else i++;
+            } else {
+                if (i == 0) i = KEY_ACTIONS - 1;
+                else if (i == KEY_ROWS) i = KEY_ACTIONS;
+                else if (i == KEY_ACTIONS) i = KEY_ROWS - 1;
+                else i--;
+            }
+            selected[page] = i;
             revision++;
             return;
         }
@@ -394,19 +404,28 @@ void menu_pointer(float x, float y, int click)
             return;
         }
         float top = LIST_Y + HEADER_H;
-        if (x < LIST_X || x >= LIST_X + KEY_STEP + KEY_WIDTH || y < LIST_Y) return;
+        if (x < LIST_X || x >= LIST_X + LIST_W * 2 || y < LIST_Y) return;
         if (y < top) {
-            if (click > 0 && x < LIST_X + 170) menu_input(MENU_PREVIOUS);
-            if (click > 0 && x > LIST_X + KEY_STEP + KEY_WIDTH - 170) menu_input(MENU_NEXT);
+            if (x < LIST_X + LIST_W) {
+                if (click > 0 && x < LIST_X + LIST_W / 3) menu_input(MENU_PREVIOUS);
+                else if (click > 0 && x > LIST_X + LIST_W * 2 / 3) menu_input(MENU_NEXT);
+                return;
+            }
+            if (selected[page] != KEY_ACTIONS) {
+                menu_cancel_binding();
+                selected[page] = KEY_ACTIONS;
+                key_slot = 0;
+                revision++;
+            }
+            if (click > 0) keyboard_select();
             return;
         }
-        int col = x >= LIST_X + KEY_STEP;
-        float local = x - LIST_X - col * KEY_STEP;
-        if (local >= KEY_WIDTH || y >= top + KEY_ROW * (KEY_ROWS + 1)) return;
+        if (y >= top + KEY_ROW * KEY_ROWS) return;
+        int col = x >= LIST_X + LIST_W;
+        float local = x - LIST_X - col * LIST_W;
         int row = (int)((y - top) / KEY_ROW);
-        if (row == KEY_ROWS && !col) return;
         int i = col * KEY_ROWS + row;
-        int slot = i < KEY_ACTIONS && local >= (KEY_LABEL + KEY_WIDTH) / 2;
+        int slot = local >= (KEY_LABEL + LIST_W) / 2;
         if (selected[page] != i || key_slot != slot) {
             menu_cancel_binding();
             selected[page] = i;
@@ -690,71 +709,7 @@ static const char* value_text(const Row* row, char* buffer, size_t capacity)
     return buffer;
 }
 
-static void draw_keyboard(Canvas* c)
-{
-    float width = KEY_STEP + KEY_WIDTH, right = LIST_X + width;
-    float top = LIST_Y + HEADER_H, header = LIST_Y + HEADER_H / 2;
-    float slot_width = (KEY_WIDTH - KEY_LABEL) / 2;
-    box(c, LIST_X, 55, width, 31, title_fill);
-    write_text(c, FONT_ROW, LIST_X + 8, 70, ALIGN_LEFT, text_color, "[ SETTINGS ]");
-    write_text(c, FONT_BODY, right - 10, 70, ALIGN_RIGHT, prompt_text, "F4   Save and close");
-    box(c, LIST_X, LIST_Y, width, HEADER_H, title_fill);
-    arrow(c, LIST_X + 13, header, -1, text_color);
-    arrow(c, right - 13, header, 1, text_color);
-    write_text(c, FONT_BODY, LIST_X + 30, header, ALIGN_LEFT, prompt_text, "Q  /  L1");
-    write_text(c, FONT_BODY, right - 30, header, ALIGN_RIGHT, prompt_text, "E  /  R1");
-    write_text(c, FONT_ROW, LIST_X + width / 2, header, ALIGN_CENTER, selected_text, "Keyboard");
-    for (int col = 0; col < 2; col++) {
-        float x = LIST_X + col * KEY_STEP;
-        box(c, x, top, KEY_WIDTH, KEY_ROW * KEY_ROWS, list_fill);
-        for (int row = 0; row < KEY_ROWS; row++) {
-            int i = col * KEY_ROWS + row, active = i == selected[page];
-            float y = top + row * KEY_ROW, middle = y + KEY_ROW / 2;
-            if (active) {
-                row_mark(c, x + 8, middle - 6, selected_text);
-                box(c, x + KEY_LABEL + slot_width * key_slot, y, slot_width, KEY_ROW, highlight);
-            }
-            write_text(c, FONT_BODY, x + 24, middle, ALIGN_LEFT, active ? selected_text : text_color, keyboard_label(i));
-            for (int slot = 0; slot < KEY_SLOTS; slot++) {
-                int chosen = active && slot == key_slot;
-                const char* name = keyboard_name(i, slot);
-                int empty = !strcmp(name, "None");
-                write_text(c, FONT_BODY, x + KEY_LABEL + slot_width * (slot + 0.5f), middle, ALIGN_CENTER,
-                           chosen ? selected_text : empty ? dim_text : text_color,
-                           chosen && capturing ? "Press a key" : empty ? "-" : name);
-            }
-        }
-    }
-    float bottom = top + KEY_ROWS * KEY_ROW;
-    box(c, LIST_X + KEY_STEP, bottom, KEY_WIDTH, KEY_ROW, selected[page] == KEY_ACTIONS ? highlight : title_fill);
-    write_text(c, FONT_BODY, LIST_X + KEY_STEP + KEY_WIDTH / 2, bottom + KEY_ROW / 2, ALIGN_CENTER, selected_text,
-               confirm_reset ? "Confirm reset of all keys" : "Restore default keys");
-    box(c, LIST_X, 516, width, 83, help_fill);
-    write_text(c, FONT_BODY, LIST_X + 12, 538, ALIGN_LEFT, text_color, capturing ?
-               "Press a key to bind it. Esc cancels. Delete clears this binding." :
-               "Choose either key with the arrows. Press Enter or click to bind. Delete or right-click clears a key.");
-    const char* hint = "Either key activates the action. Menu controls stay the same.";
-    char conflict[128];
-    if (!capturing && selected[page] < KEY_ACTIONS) {
-        const char* key = keyboard_name(selected[page], key_slot);
-        if (strcmp(key, "None")) {
-            for (int i = 0; i < KEY_ACTIONS; i++) {
-                if (i == selected[page]) continue;
-                if (!strcmp(key, keyboard_name(i, 0)) || !strcmp(key, keyboard_name(i, 1))) {
-                    snprintf(conflict, sizeof conflict, "%s is also assigned to %s. Both actions will trigger.", key, keyboard_label(i));
-                    hint = conflict;
-                    break;
-                }
-            }
-        }
-    }
-    if (confirm_reset) hint = "Press Enter again to reset all keyboard bindings. Esc cancels.";
-    if (invalid_key) hint = "Reserved or unsupported key. Try another key.";
-    if (save_failed) hint = "Could not save config.ini. Close again to continue without saving.";
-    write_text(c, FONT_BODY, LIST_X + 12, 572, ALIGN_LEFT, save_failed || invalid_key || hint == conflict ? amber : prompt_text, hint);
-}
-
-static void draw_menu(Canvas* c)
+static void draw_header(Canvas* c, const char* title, float list_height)
 {
     const float right = LIST_X + LIST_W;
     box(c, LIST_X, 55, LIST_W, 31, title_fill);
@@ -763,16 +718,126 @@ static void draw_menu(Canvas* c)
     write_text(c, FONT_ROW, close, 70.5f, ALIGN_LEFT, prompt_text, "Close");
     key_cap(c, close - 7 - fmaxf(text_width(c, FONT_KEY, "F4") + 14, 26), 70.5f, "F4");
 
-    const Page* shown = &pages[page];
-    box(c, LIST_X, LIST_Y, LIST_W, HEADER_H + ROW_H * shown->count + 1, list_fill);
+    box(c, LIST_X, LIST_Y, LIST_W, list_height, list_fill);
     float header = LIST_Y + HEADER_H / 2;
     arrow(c, LIST_X + 13, header, -1, text_color);
     key_cap(c, LIST_X + 21, header, "L1");
-    write_text(c, FONT_ROW, LIST_X + LIST_W / 2, header, ALIGN_CENTER, text_color, shown->name);
+    write_text(c, FONT_ROW, LIST_X + LIST_W / 2, header, ALIGN_CENTER, text_color, title);
     key_cap(c, right - 47, header, "R1");
     arrow(c, right - 13, header, 1, text_color);
     int rule = snap(c, LIST_Y + HEADER_H);
     fill_pixels(c, snap(c, LIST_X) + hair(c), rule - hair(c), snap(c, right) - hair(c), rule, border);
+}
+
+static void draw_status_panel(Canvas* c)
+{
+    char value[64];
+    box(c, 864, 509.5f, 320, 121, help_fill);
+    write_text(c, FONT_BODY, 871, 525, ALIGN_LEFT, text_color, "[ Display ]");
+    snprintf(value, sizeof value, "%d x %d", output_width, output_height);
+    write_text(c, FONT_BODY, 1177, 525, ALIGN_RIGHT, text_color, value);
+    write_text(c, FONT_BODY, 871, 548, ALIGN_LEFT, text_color, "[ Frame Rate ]");
+    snprintf(value, sizeof value, "%d", output_fps);
+    write_text(c, FONT_BODY, 1177, 548, ALIGN_RIGHT, text_color, value);
+    write_text(c, FONT_BODY, 871, 615, ALIGN_LEFT, text_color, "[ Headset ]");
+    write_text(c, FONT_BODY, 1177, 615, ALIGN_RIGHT, text_color, headset_text);
+}
+
+static void draw_keyboard(Canvas* c)
+{
+    const float top = LIST_Y + HEADER_H, header = LIST_Y + HEADER_H / 2;
+    const float col1_x = LIST_X + LIST_W;
+    const float panel_h = HEADER_H + KEY_ROW * KEY_ROWS + 1;
+    const float slot_width = (LIST_W - KEY_LABEL) / 2;
+    const int t = hair(c);
+
+    draw_header(c, "Keyboard", panel_h);
+
+    /* Right column seamlessly aligns top and bottom with the left column. */
+    int c1_x0 = snap(c, col1_x) - t, c1_x1 = snap(c, col1_x + LIST_W);
+    int c1_y0 = snap(c, LIST_Y), c1_y1 = snap(c, LIST_Y + panel_h);
+    fill_pixels(c, c1_x0 + t, c1_y0 + t, c1_x1 - t, c1_y1 - t, list_fill);
+    fill_pixels(c, c1_x0, c1_y0, c1_x1, c1_y0 + t, border);
+    fill_pixels(c, c1_x0, c1_y1 - t, c1_x1, c1_y1, border);
+    fill_pixels(c, c1_x0, c1_y0 + t, c1_x0 + t, c1_y1 - t, border);
+    fill_pixels(c, c1_x1 - t, c1_y0 + t, c1_x1, c1_y1 - t, border);
+
+    int rule = snap(c, top);
+    fill_pixels(c, c1_x0 + t, rule - t, c1_x1 - t, rule, border);
+    int reset_active = selected[page] == KEY_ACTIONS;
+    Color reset_color = reset_active ? selected_text : text_color;
+    if (reset_active) {
+        fill_pixels(c, snap(c, col1_x) + t, c1_y0 + 2 * t,
+                    snap(c, col1_x + LIST_W) - 2 * t, rule - t, highlight);
+    }
+    row_mark(c, col1_x + 7.5f, header - 6, reset_color);
+    write_text(c, FONT_ROW, col1_x + 25, header, ALIGN_LEFT,
+               reset_active && confirm_reset ? amber : reset_color,
+               confirm_reset ? "Confirm Reset All Keys" : "Restore Default Keys");
+
+    for (int col = 0; col < 2; col++) {
+        float x = LIST_X + col * LIST_W;
+        for (int row = 0; row < KEY_ROWS; row++) {
+            int i = col * KEY_ROWS + row, active = i == selected[page];
+            float y = top + row * KEY_ROW, middle = y + KEY_ROW / 2;
+            Color color = active ? selected_text : text_color;
+            if (active) {
+                Color row_bar = highlight;
+                row_bar.a = 0.30f;
+                fill_pixels(c, snap(c, x) + (col ? t : 2 * t), snap(c, y) + t,
+                            snap(c, x + LIST_W) - 2 * t, snap(c, y + KEY_ROW), row_bar);
+                float sx = x + KEY_LABEL + slot_width * key_slot;
+                fill_pixels(c, snap(c, sx), snap(c, y) + t,
+                            snap(c, sx + slot_width) - (key_slot == 1 ? 2 * t : 0),
+                            snap(c, y + KEY_ROW), highlight);
+            }
+            row_mark(c, x + 7.5f, middle - 6, color);
+            write_text(c, FONT_BODY, x + 25, middle, ALIGN_LEFT, color, keyboard_label(i));
+            for (int slot = 0; slot < KEY_SLOTS; slot++) {
+                int chosen = active && slot == key_slot;
+                const char* name = keyboard_name(i, slot);
+                int empty = !strcmp(name, "None");
+                Color slot_color = chosen && capturing ? amber : chosen ? selected_text : empty ? dim_text : text_color;
+                write_text(c, FONT_BODY, x + KEY_LABEL + slot_width * (slot + 0.5f), middle, ALIGN_CENTER,
+                           slot_color, chosen && capturing ? "Press a key" : empty ? "-" : name);
+            }
+        }
+    }
+
+    box(c, 95, 509.5f, 753, 121, help_fill);
+    write_text(c, FONT_BODY, 102, 528, ALIGN_LEFT, text_color, capturing ?
+               "Press a key to bind it. Esc cancels. Delete clears this binding." :
+               "Choose either key with the arrows. Press Enter or click to bind. Delete or right-click clears a key.");
+    write_text(c, FONT_BODY, 102, 555, ALIGN_LEFT, text_color,
+               "Either key activates the action. Menu controls stay the same.");
+    const char* status = NULL;
+    char conflict[128];
+    if (!capturing && selected[page] < KEY_ACTIONS) {
+        const char* key = keyboard_name(selected[page], key_slot);
+        if (strcmp(key, "None")) {
+            for (int i = 0; i < KEY_ACTIONS; i++) {
+                if (i == selected[page]) continue;
+                if (!strcmp(key, keyboard_name(i, 0)) || !strcmp(key, keyboard_name(i, 1))) {
+                    snprintf(conflict, sizeof conflict, "%s is also assigned to %s. Both actions will trigger.", key, keyboard_label(i));
+                    status = conflict;
+                    break;
+                }
+            }
+        }
+    }
+    if (confirm_reset) status = "Press Enter again to reset all keyboard bindings. Esc cancels.";
+    if (invalid_key) status = "Reserved or unsupported key. Try another key.";
+    if (save_failed) status = "config.ini could not be saved. Close again to continue without saving.";
+    if (status) write_text(c, FONT_BODY, 102, 611, ALIGN_LEFT, amber, status);
+
+    draw_status_panel(c);
+}
+
+static void draw_menu(Canvas* c)
+{
+    const float right = LIST_X + LIST_W;
+    const Page* shown = &pages[page];
+    draw_header(c, shown->name, HEADER_H + ROW_H * shown->count + 1);
 
     for (int i = 0; i < shown->count; i++) {
         const Row* row = &shown->rows[i];
@@ -822,16 +887,7 @@ static void draw_menu(Canvas* c)
         write_text(c, FONT_BODY, 102, 611, ALIGN_LEFT, dim_text, found);
     }
 
-    char value[64];
-    box(c, 864, 509.5f, 320, 121, help_fill);
-    write_text(c, FONT_BODY, 871, 525, ALIGN_LEFT, text_color, "[ Display ]");
-    snprintf(value, sizeof value, "%d x %d", output_width, output_height);
-    write_text(c, FONT_BODY, 1177, 525, ALIGN_RIGHT, text_color, value);
-    write_text(c, FONT_BODY, 871, 548, ALIGN_LEFT, text_color, "[ Frame Rate ]");
-    snprintf(value, sizeof value, "%d", output_fps);
-    write_text(c, FONT_BODY, 1177, 548, ALIGN_RIGHT, text_color, value);
-    write_text(c, FONT_BODY, 871, 615, ALIGN_LEFT, text_color, "[ Headset ]");
-    write_text(c, FONT_BODY, 1177, 615, ALIGN_RIGHT, text_color, headset_text);
+    draw_status_panel(c);
 }
 
 static const char* format_name(uint32_t format, char* buffer, size_t capacity)
