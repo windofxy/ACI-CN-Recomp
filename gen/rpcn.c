@@ -23,7 +23,7 @@ enum {
     RPCN_LOGIN = 0, RPCN_REQUEST_TICKET = 28, RPCN_GET_NETWORK_TIME = 37,
     RPCN_REPLY = 1, RPCN_NOTIFICATION = 2, RPCN_SERVER_INFO = 3,
     RPCN_IO_MS = 5000, RPCN_HEARTBEAT_MS = 5000,
-    RPCN_RETRY_INTERVAL_MS = 1500, RPCN_RETRY_WINDOW_MS = 15000
+    RPCN_HEARTBEAT_GRACE_MS = 1500, RPCN_RETRY_INTERVAL_MS = 1500, RPCN_RETRY_WINDOW_MS = 15000
 };
 
 typedef struct {
@@ -35,7 +35,11 @@ typedef struct {
     size_t cipher_size, plain_pos, plain_size;
     uint64_t request_id;
     ULONGLONG sign_in_deadline;
-    int have_creds, have_context;
+    int have_creds, have_context, fatal;
+    const char *stage, *failure;
+    unsigned command, generation, code;
+    ULONGLONG started, heartbeat, failed_at;
+    uint64_t user;
 } RpcnConnection;
 
 typedef struct {
@@ -217,34 +221,43 @@ static ADDRINFOEXW* resolve_host(const RpcnConfig* cfg, ULONGLONG end)
     return NULL;
 }
 
-static SOCKET connect_socket(const RpcnConnection* conn, const RpcnConfig* cfg)
+static int fail_io(RpcnConnection* conn, const char* reason, unsigned code);
+
+static SOCKET connect_socket(RpcnConnection* conn, const RpcnConfig* cfg)
 {
     ULONGLONG end = io_deadline(conn);
     ADDRINFOEXW* addresses = resolve_host(cfg, end);
-    if (!addresses) return INVALID_SOCKET;
+    if (!addresses) {
+        fail_io(conn, "resolve", 0);
+        return INVALID_SOCKET;
+    }
+    int error = WSAETIMEDOUT;
     SOCKET connected = INVALID_SOCKET;
     for (const ADDRINFOEXW* a = addresses; a && GetTickCount64() < end; a = a->ai_next) {
         SOCKET s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
-        if (s == INVALID_SOCKET) continue;
+        if (s == INVALID_SOCKET) { error = WSAGetLastError(); continue; }
 
         u_long nonblocking = 1;
         if (ioctlsocket(s, FIONBIO, &nonblocking) != 0) {
+            error = WSAGetLastError();
             closesocket(s);
             continue;
         }
         int rc = connect(s, a->ai_addr, (int)a->ai_addrlen);
-        if (rc != 0 && WSAGetLastError() == WSAEWOULDBLOCK) {
+        error = rc ? WSAGetLastError() : 0;
+        if (error == WSAEWOULDBLOCK) {
             fd_set writable, failed;
             FD_ZERO(&writable);
             FD_SET(s, &writable);
             failed = writable;
             ULONGLONG now = GetTickCount64(), left = now < end ? end - now : 0;
             struct timeval timeout = {(long)(left / 1000), (long)(left % 1000) * 1000};
-            if (select(0, NULL, &writable, &failed, &timeout) > 0 && FD_ISSET(s, &writable)) {
-                int error, size = sizeof(error);
-                if (!getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&error, &size) && !error)
-                    rc = 0;
-            }
+            int ready = select(0, NULL, &writable, &failed, &timeout);
+            if (ready > 0) {
+                int size = sizeof(error);
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&error, &size)) error = WSAGetLastError();
+                else if (!error && FD_ISSET(s, &writable)) rc = 0;
+            } else error = ready ? WSAGetLastError() : WSAETIMEDOUT;
         }
         nonblocking = 0;
         DWORD timeout = RPCN_IO_MS;
@@ -254,22 +267,42 @@ static SOCKET connect_socket(const RpcnConnection* conn, const RpcnConfig* cfg)
             connected = s;
             break;
         }
+        if (!rc) error = WSAGetLastError();
         closesocket(s);
     }
+    if (connected == INVALID_SOCKET) fail_io(conn, "connect", error);
     FreeAddrInfoExW(addresses);
     return connected;
 }
 
-static int socket_send(SOCKET socket, const void* bytes, size_t size, ULONGLONG deadline)
+static int fail_io(RpcnConnection* conn, const char* reason, unsigned code)
 {
+    if (!conn->failure) {
+        conn->failure = reason;
+        conn->code = code;
+        conn->failed_at = GetTickCount64();
+    }
+    return 0;
+}
+
+static int socket_error(RpcnConnection* conn, const char* operation)
+{
+    int error = WSAGetLastError();
+    return fail_io(conn, error == WSAETIMEDOUT ? "timeout" : operation, error);
+}
+
+static int socket_send(RpcnConnection* conn, const void* bytes, size_t size, ULONGLONG deadline)
+{
+    SOCKET socket = conn->socket;
     const char* data = bytes;
     while (size) {
         ULONGLONG now = GetTickCount64();
-        if (now >= deadline) return 0;
+        if (now >= deadline) return fail_io(conn, "deadline", 0);
         DWORD timeout = (DWORD)(deadline - now);
-        if (setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout))) return 0;
+        if (setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout))) return socket_error(conn, "send-option");
         int written = send(socket, data, (int)size, 0);
-        if (written <= 0) return 0;
+        if (written < 0) return socket_error(conn, "send");
+        if (!written) return fail_io(conn, "send-eof", 0);
         data += written;
         size -= (size_t)written;
     }
@@ -278,15 +311,16 @@ static int socket_send(SOCKET socket, const void* bytes, size_t size, ULONGLONG 
 
 static int tls_receive(RpcnConnection* conn, ULONGLONG deadline)
 {
-    if (conn->cipher_size == sizeof(conn->cipher)) return 0;
+    if (conn->cipher_size == sizeof(conn->cipher)) return fail_io(conn, "TLS-buffer", 0);
     ULONGLONG now = GetTickCount64();
-    if (now >= deadline) return 0;
+    if (now >= deadline) return fail_io(conn, "deadline", 0);
     DWORD timeout = (DWORD)(deadline - now);
     if (setsockopt(conn->socket, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout)))
-        return 0;
+        return socket_error(conn, "recv-option");
     int n = recv(conn->socket, (char*)conn->cipher + conn->cipher_size,
                  (int)(sizeof(conn->cipher) - conn->cipher_size), 0);
-    if (n <= 0) return 0;
+    if (n < 0) return socket_error(conn, "recv");
+    if (!n) return fail_io(conn, "TCP-eof", 0);
     conn->cipher_size += (size_t)n;
     return 1;
 }
@@ -467,7 +501,7 @@ static int tls_connect(RpcnConnection* conn, const RpcnConfig* cfg)
 
         if (result == SEC_E_OK || result == SEC_I_CONTINUE_NEEDED)
             conn->have_context = 1;
-        int sent = !out.cbBuffer || socket_send(conn->socket, out.pvBuffer, out.cbBuffer, deadline);
+        int sent = !out.cbBuffer || socket_send(conn, out.pvBuffer, out.cbBuffer, deadline);
         if (out.pvBuffer) FreeContextBuffer(out.pvBuffer);
         if (!sent) return 0;
 
@@ -475,11 +509,12 @@ static int tls_connect(RpcnConnection* conn, const RpcnConfig* cfg)
             if (!tls_receive(conn, deadline)) return 0;
             continue;
         }
-        if (result != SEC_E_OK && result != SEC_I_CONTINUE_NEEDED) return 0;
+        if (result != SEC_E_OK && result != SEC_I_CONTINUE_NEEDED) return fail_io(conn, "TLS-handshake", result);
         tls_keep_extra(conn, in, 2);
         if (result == SEC_E_OK) {
             SecPkgContext_StreamSizes sizes;
             if (!tls_verify_certificate(conn, cfg)) {
+                conn->fatal = 1;
                 fprintf(stderr, "[RPCN] Server certificate validation failed.\n");
                 return 0;
             }
@@ -511,8 +546,9 @@ static int tls_send(RpcnConnection* conn, const void* bytes, size_t size, ULONGL
             {0, SECBUFFER_EMPTY, NULL}
         };
         SecBufferDesc message = {SECBUFFER_VERSION, 4, buffers};
-        if (EncryptMessage(&conn->context, 0, &message, 0) != SEC_E_OK ||
-            !socket_send(conn->socket, record, buffers[0].cbBuffer + buffers[1].cbBuffer + buffers[2].cbBuffer,
+        SECURITY_STATUS result = EncryptMessage(&conn->context, 0, &message, 0);
+        if (result != SEC_E_OK) return fail_io(conn, "TLS-encrypt", result);
+        if (!socket_send(conn, record, buffers[0].cbBuffer + buffers[1].cbBuffer + buffers[2].cbBuffer,
                          deadline))
             return 0;
         data += amount;
@@ -543,7 +579,7 @@ static int tls_read(RpcnConnection* conn, void* bytes, size_t size, ULONGLONG de
             if (!tls_receive(conn, deadline)) return 0;
             continue;
         }
-        if (result != SEC_E_OK) return 0;
+        if (result != SEC_E_OK) return fail_io(conn, result == SEC_I_CONTEXT_EXPIRED ? "TLS-close" : "TLS-decrypt", result);
         conn->plain_size = conn->plain_pos = 0;
         for (unsigned i = 0; i < 4; i++) {
             if (buffers[i].BufferType == SECBUFFER_DATA && buffers[i].cbBuffer) {
@@ -555,7 +591,7 @@ static int tls_read(RpcnConnection* conn, void* bytes, size_t size, ULONGLONG de
         }
         tls_keep_extra(conn, buffers, 4);
     }
-    return size == 0;
+    return !size || fail_io(conn, "deadline", 0);
 }
 
 static uint64_t get_le(const unsigned char* bytes, unsigned size)
@@ -574,7 +610,9 @@ static int read_header(RpcnConnection* conn, unsigned char* header, ULONGLONG de
 {
     if (!tls_read(conn, header, RPCN_HEADER, deadline)) return 0;
     uint64_t length = get_le(header + 3, 4);
-    return length >= RPCN_HEADER && length <= RPCN_HEADER + RPCN_BODY_MAX;
+    if (length < RPCN_HEADER || length > RPCN_HEADER + RPCN_BODY_MAX)
+        return fail_io(conn, "frame-length", (unsigned)length);
+    return 1;
 }
 
 static int discard(RpcnConnection* conn, size_t length, ULONGLONG deadline)
@@ -592,10 +630,20 @@ static int receive_notification(RpcnConnection* conn, const uint8_t* header, ULO
 {
     unsigned type = (unsigned)get_le(header + 1, 2);
     size_t size = (size_t)get_le(header + 3, 4) - RPCN_HEADER;
-    if ((type > 4 && type != 12) || !size || size > ROOM_PACKET_MAX) return discard(conn, size, deadline);
+    if ((type > 4 && type != 12) || !size || size > ROOM_PACKET_MAX) {
+        if (!size || size > ROOM_PACKET_MAX)
+            fprintf(stderr, "[RPCN] t=%llu gen=%u ignored notice type=%u bytes=%zu\n",
+                    GetTickCount64(), conn->generation, type, size);
+        return discard(conn, size, deadline);
+    }
     uint8_t* bytes = malloc(size);
     if (!bytes) return discard(conn, size, deadline);
-    if (!tls_read(conn, bytes, size, deadline)) { free(bytes); return 0; }
+    if (!tls_read(conn, bytes, size, deadline)) {
+        fprintf(stderr, "[RPCN] t=%llu gen=%u incomplete notice type=%u bytes=%zu\n",
+                GetTickCount64(), conn->generation, type, size);
+        free(bytes);
+        return 0;
+    }
     if (type == 12) { // SignalingHelper, independent of Matching2 room state
         signaling_helper(bytes, size);
         free(bytes);
@@ -616,18 +664,23 @@ static int receive_notification(RpcnConnection* conn, const uint8_t* header, ULO
 static int read_idle_notification(RpcnConnection* conn)
 {
     for (int i = 0; i < 16; i++) {
+        conn->started = GetTickCount64();
+        conn->command = 0;
         fd_set readable;
         FD_ZERO(&readable);
         FD_SET(conn->socket, &readable);
         struct timeval timeout = {0};
         if (conn->plain_pos == conn->plain_size && !conn->cipher_size) {
             int ready = select(0, &readable, NULL, NULL, &timeout);
-            if (ready <= 0) return ready == 0;
+            if (ready < 0) return socket_error(conn, "idle-select");
+            if (!ready) return 1;
         }
         uint8_t header[RPCN_HEADER];
         ULONGLONG deadline = io_deadline(conn);
-        if (!read_header(conn, header, deadline) || header[0] != RPCN_NOTIFICATION ||
-            !receive_notification(conn, header, deadline)) return 0;
+        if (!read_header(conn, header, deadline)) return 0;
+        conn->command = (unsigned)get_le(header + 1, 2);
+        if (header[0] != RPCN_NOTIFICATION) return fail_io(conn, "idle-frame", header[0]);
+        if (!receive_notification(conn, header, deadline)) return 0;
     }
     return 1;
 }
@@ -636,6 +689,8 @@ static int request(RpcnConnection* conn, unsigned command, const void* body, siz
                    void* reply, size_t capacity, size_t* reply_size)
 {
     unsigned char packet[RPCN_HEADER];
+    conn->command = command;
+    conn->started = GetTickCount64();
     uint64_t id = ++conn->request_id;
     packet[0] = 0;
     put_le(packet + 1, command, 2);
@@ -643,6 +698,26 @@ static int request(RpcnConnection* conn, unsigned command, const void* body, siz
     put_le(packet + 7, id, 8);
     ULONGLONG deadline = io_deadline(conn);
     if (!tls_send(conn, packet, sizeof(packet), deadline) || !tls_send(conn, body, size, deadline)) return 0;
+    // Only a periodic, read-only clock probe gets a second wait. Never retry
+    // recv after SO_RCVTIMEO or start a new request with a partial frame.
+    int suspect = 0;
+    if (command == RPCN_GET_NETWORK_TIME && conn->heartbeat &&
+        conn->plain_pos == conn->plain_size && !conn->cipher_size) {
+        ULONGLONG now = GetTickCount64();
+        DWORD left = now < deadline ? (DWORD)(deadline - now) : 0;
+        struct timeval timeout = {left / 1000, (left % 1000) * 1000};
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(conn->socket, &readable);
+        int ready = select(0, &readable, NULL, NULL, &timeout);
+        if (ready < 0) return socket_error(conn, "heartbeat-select");
+        if (!ready) {
+            suspect = 1;
+            deadline += RPCN_HEARTBEAT_GRACE_MS;
+            fprintf(stderr, "[RPCN] t=%llu gen=%u suspect heartbeat id=%llu waiting for same reply.\n",
+                    GetTickCount64(), conn->generation, id);
+        }
+    }
     while (read_header(conn, packet, deadline)) {
         size_t n = (size_t)get_le(packet + 3, 4) - RPCN_HEADER;
         if (packet[0] == RPCN_NOTIFICATION) {
@@ -650,9 +725,17 @@ static int request(RpcnConnection* conn, unsigned command, const void* body, siz
             continue;
         }
         if (packet[0] != RPCN_REPLY || get_le(packet + 1, 2) != command ||
-            get_le(packet + 7, 8) != id || !n || n > capacity) return 0;
+            get_le(packet + 7, 8) != id || !n || n > capacity) {
+            fprintf(stderr, "[RPCN] Unexpected frame type=%u command=%u id=%llu bytes=%zu\n",
+                    packet[0], (unsigned)get_le(packet + 1, 2), get_le(packet + 7, 8), n);
+            return fail_io(conn, "reply-frame", packet[0]);
+        }
         *reply_size = n;
-        return tls_read(conn, reply, n, deadline);
+        if (!tls_read(conn, reply, n, deadline)) return 0;
+        if (suspect && n == 9 && !((uint8_t*)reply)[0] && get_le((uint8_t*)reply+1,8))
+            fprintf(stderr, "[RPCN] t=%llu gen=%u heartbeat recovered id=%llu elapsed=%llu ms\n",
+                    GetTickCount64(), conn->generation, id, GetTickCount64()-conn->started);
+        return 1;
     }
     return 0;
 }
@@ -682,6 +765,7 @@ static int login(RpcnConnection* conn, const RpcnConfig* cfg, RpcnProfile* info)
     }
     unsigned actual = (unsigned)get_le(version, sizeof(version));
     if (actual != RPCN_PROTOCOL) {
+        conn->fatal = 1;
         fprintf(stderr, "[RPCN] Expected server protocol %u, received %u.\n", RPCN_PROTOCOL, actual);
         return 0;
     }
@@ -698,6 +782,9 @@ static int login(RpcnConnection* conn, const RpcnConfig* cfg, RpcnProfile* info)
                               reply, RPCN_BODY_MAX, &size);
     SecureZeroMemory(auth, sizeof(auth));
     if (ok && reply[0]) {
+        // Protocol 34: invalid username, password or token. Already logged in (6) may clear.
+        conn->fatal = reply[0] >= 7 && reply[0] <= 9;
+        fail_io(conn, "login-rejected", reply[0]);
         fprintf(stderr, "[RPCN] Login rejected (result %u).\n", reply[0]);
         ok = 0;
     }
@@ -708,7 +795,7 @@ static int login(RpcnConnection* conn, const RpcnConfig* cfg, RpcnProfile* info)
              size - pos >= 8;
         if (ok) {
             memcpy(info->npid, cfg->npid, npid_len);
-            p2p_start(conn->socket, get_le(reply + pos, 8), info->npid);
+            conn->user = get_le(reply + pos, 8);
         }
     }
     free(reply);
@@ -719,14 +806,14 @@ static int sync_time(RpcnConnection* conn)
 {
     unsigned char reply[9];
     size_t size;
-    if (!request(conn, RPCN_GET_NETWORK_TIME, NULL, 0, reply, sizeof(reply), &size) ||
-        size != sizeof(reply) || reply[0]) return 0;
+    if (!request(conn, RPCN_GET_NETWORK_TIME, NULL, 0, reply, sizeof(reply), &size)) return 0;
+    if (size != sizeof(reply) || reply[0]) return fail_io(conn, "clock-reply", reply[0]);
     uint64_t tick = get_le(reply + 1, 8);
-    if (!tick) return 0;
+    if (!tick) return fail_io(conn, "clock-zero", 0);
 
     AcquireSRWLockExclusive(&session_lock);
     time_at_sync = tick;
-    clock_at_sync = GetTickCount64();
+    conn->heartbeat = clock_at_sync = GetTickCount64();
     ReleaseSRWLockExclusive(&session_lock);
     return 1;
 }
@@ -767,28 +854,41 @@ static int run_session(const RpcnConfig* cfg, ULONGLONG retry_until)
 {
     RpcnProfile info = {0};
     RpcnConnection conn = {.socket = INVALID_SOCKET, .sign_in_deadline = retry_until};
+    static LONG generation;
+    conn.generation = InterlockedIncrement(&generation);
+    conn.started = GetTickCount64();
+    conn.stage = "connect";
+    SYSTEMTIME utc;
+    GetSystemTime(&utc);
+    fprintf(stderr, "[RPCN] t=%llu gen=%u UTC=%04u-%02u-%02uT%02u:%02u:%02u.%03uZ\n",
+            conn.started, conn.generation, utc.wYear, utc.wMonth, utc.wDay, utc.wHour,
+            utc.wMinute, utc.wSecond, utc.wMilliseconds);
     int signed_in = 0;
     if (retry_until && GetTickCount64() >= retry_until) goto close;
     if (!tls_connect(&conn, cfg)) {
         fprintf(stderr, "[RPCN] Could not establish verified TLS (check host, port and certificate).\n");
         goto close;
     }
+    conn.stage = "login";
     if (!login(&conn, cfg, &info)) {
         fprintf(stderr, "[RPCN] Login failed.\n");
         goto close;
     }
+    conn.stage = "verify-clock";
+    if (retry_until) fprintf(stderr, "[RPCN] t=%llu gen=%u verifying new session.\n", GetTickCount64(), conn.generation);
     if (!sync_time(&conn)) {
         fprintf(stderr, "[RPCN] Network time unavailable.\n");
         goto close;
     }
     if (retry_until && GetTickCount64() >= retry_until) goto close;
     conn.sign_in_deadline = 0;
+    p2p_start(conn.socket, conn.user, info.npid);
     AcquireSRWLockExclusive(&session_lock);
     profile = info;
     status = RPCN_ONLINE;
     signed_in = 1;
     ReleaseSRWLockExclusive(&session_lock);
-    fprintf(stderr, "[RPCN] %s (protocol %u); network clock synchronized.\n",
+    fprintf(stderr, "[RPCN] t=%llu gen=%u %s (protocol %u); network clock synchronized.\n", GetTickCount64(), conn.generation,
             retry_until ? "Reconnected" : "Signed in", RPCN_PROTOCOL);
 
     for (;;) {
@@ -814,11 +914,13 @@ static int run_session(const RpcnConfig* cfg, ULONGLONG retry_until)
         int refresh = GetTickCount64() - clock_at_sync >= RPCN_HEARTBEAT_MS;
         ReleaseSRWLockExclusive(&session_lock);
         if (queued) {
+            conn.stage = "ticket";
             int ok = fetch_ticket(&conn, service, cookie, count);
             SecureZeroMemory(cookie, sizeof(cookie));
             if (!ok) break;
         }
         if (job) {
+            conn.stage = "request";
             size_t reply_size = 0;
             int ok = InterlockedCompareExchange(&job->references, 0, 0) == 1 ||
                 request(&conn, job->command, job->bytes, job->body_size,
@@ -832,21 +934,38 @@ static int run_session(const RpcnConfig* cfg, ULONGLONG retry_until)
             rpcn_job_release(job);
             if (!ok) break;
         }
-        if (refresh && !sync_time(&conn)) break;
-        if (!queued && !job && !read_idle_notification(&conn)) break;
+        if (refresh) {
+            conn.stage = "heartbeat";
+            if (!sync_time(&conn)) break;
+        }
+        if (!queued && !job) {
+            conn.stage = "idle";
+            if (!read_idle_notification(&conn)) break;
+        }
     }
-    fprintf(stderr, "[RPCN] Session disconnected.\n");
 
 close:
+    if (!conn.failure) fail_io(&conn, retry_until && GetTickCount64() >= retry_until ?
+                               "retry-deadline" : "protocol-or-setup", 0);
+    fprintf(stderr, "[RPCN] t=%llu gen=%u first failure stage=%s cmd=%u id=%llu reason=%s code=0x%x elapsed=%llu heartbeat_age=%llu ms\n",
+            conn.failed_at, conn.generation, conn.stage, conn.command, conn.request_id,
+            conn.failure, conn.code, conn.failed_at-conn.started,
+            conn.heartbeat ? conn.failed_at-conn.heartbeat : 0);
     if (conn.have_context) DeleteSecurityContext(&conn.context);
     if (conn.have_creds) FreeCredentialsHandle(&conn.creds);
-    if (conn.socket != INVALID_SOCKET) closesocket(conn.socket);
-    p2p_stop();
+    if (conn.socket != INVALID_SOCKET && closesocket(conn.socket))
+        fprintf(stderr, "[RPCN] cleanup closesocket WSA=%d\n", WSAGetLastError());
+    int retry = !conn.fatal && (signed_in || GetTickCount64() < retry_until);
+    // The P2P guard can acquire session_lock when completing signaling jobs.
+    // Finish teardown before publishing FAILED and allowing another worker to start.
+    if (!retry || !p2p_room_live()) {
+        fprintf(stderr, "[RPCN] t=%llu gen=%u stopping P2P reason=%s\n", GetTickCount64(), conn.generation,
+                conn.fatal ? "identity" : retry ? "no-live-member" : "failed");
+        p2p_stop();
+    } else fprintf(stderr, "[RPCN] t=%llu gen=%u reconnecting with live P2P.\n", GetTickCount64(), conn.generation);
     AcquireSRWLockExclusive(&session_lock);
-    int retry = signed_in || GetTickCount64() < retry_until;
-    if (retry) {
-        if (ticket.pending) ticket.queued = 1;
-    } else {
+    // A queued ticket has not been sent yet. Do not reissue an in-flight one.
+    if (!retry || (ticket.pending && !ticket.queued)) {
         if (ticket.pending) {
             ticket.ready = 1;
             ticket.result = (int32_t)0x8002aa0cu;
@@ -871,8 +990,15 @@ close:
     }
     WakeAllConditionVariable(&session_ready);
     ReleaseSRWLockExclusive(&session_lock);
-    if (retry_until && !retry) fprintf(stderr, "[RPCN] Reconnect timed out.\n");
+    if (retry_until && !retry) fprintf(stderr, "[RPCN] Reconnect %s.\n", conn.fatal ? "rejected" : "timed out");
     return signed_in;
+}
+
+// Keep UDP independent of blocking Schannel reads, DNS and retry backoff.
+static DWORD WINAPI maintain_udp(void* stop)
+{
+    while (WaitForSingleObject(stop, 50) == WAIT_TIMEOUT) p2p_tick();
+    return 0;
 }
 
 static DWORD WINAPI session_main(void* unused)
@@ -882,6 +1008,9 @@ static DWORD WINAPI session_main(void* unused)
     WSADATA wsa;
     int winsock = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
     if (winsock && read_config(&cfg)) {
+        HANDLE stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+        HANDLE worker = stop ? CreateThread(NULL, 0, maintain_udp, stop, 0, NULL) : NULL;
+        if (!worker) fprintf(stderr, "[RPCN] UDP worker unavailable, using foreground polling.\n");
         ULONGLONG retry_until = 0;
         for (;;) {
             if (run_session(&cfg, retry_until))
@@ -893,6 +1022,12 @@ static DWORD WINAPI session_main(void* unused)
                 Sleep(left < RPCN_RETRY_INTERVAL_MS ? (DWORD)left : RPCN_RETRY_INTERVAL_MS);
             }
         }
+        if (worker) {
+            SetEvent(stop);
+            WaitForSingleObject(worker, INFINITE);
+            CloseHandle(worker);
+        }
+        if (stop) CloseHandle(stop);
     } else {
         fprintf(stderr, "[RPCN] Could not initialize networking or read RPCN settings.\n");
         AcquireSRWLockExclusive(&session_lock);

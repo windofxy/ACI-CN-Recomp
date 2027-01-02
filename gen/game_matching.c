@@ -75,6 +75,7 @@ int ppu_solo_sortie(void)
 static void end_room(void)
 {
     InterlockedExchange(&solo_sortie, 0);
+    if (context.room) fprintf(stderr, "[NP2] t=%llu ctx=%u end room=%llu\n", GetTickCount64(), context.id, context.room);
     context.room = 0;
 }
 
@@ -84,7 +85,11 @@ static void observe_room(unsigned command, uint8_t* bytes, uint32_t at)
     if (command == CREATE_ROOM || command == JOIN_ROOM) context.room = room;
     if (room != context.room) return;
     uint32_t me = PPU_LW(bytes, at + 44);
-    int alone = room && PPU_LW(bytes, at + 40) == 1 && me && me == PPU_LW(bytes, at + 48);
+    uint32_t owner = PPU_LW(bytes, at + 48);
+    if (command == CREATE_ROOM || command == JOIN_ROOM || command == GET_INTERNAL)
+        fprintf(stderr, "[NP2] t=%llu ctx=%u room=%llu member=%u owner=%u\n", GetTickCount64(), context.id, room,
+                me ? PPU_LH(bytes, me + 56) : 0, owner ? PPU_LH(bytes, owner + 56) : 0);
+    int alone = room && PPU_LW(bytes, at + 40) == 1 && me && me == owner;
     if (command == CREATE_ROOM)
         InterlockedExchange(&solo_sortie, alone && settings_at_start(SETTING_SOLO_SORTIE));
     else if (command == JOIN_ROOM || !alone)
@@ -190,6 +195,7 @@ static int finish_discovery(int wait)
     if (context.started != 1) context.started = 0;
     rpcn_job_release(context.discovery);
     context.discovery = NULL;
+    fprintf(stderr, "[NP2] t=%llu ctx=%u started=%u\n", GetTickCount64(), context.id, context.started);
     context.context_event = context.started ? 0x6f02 : 0x6f01;
     context.context_error = context.started ? 0 : CONNECTION_CLOSED;
     return context.started != 0;
@@ -838,7 +844,14 @@ static uint32_t submit(const Operation* op, Guest g, uint32_t p, uint32_t opt, u
 {
     if (!range(g.size, p, op->size) || (out && !range(g.size, out, 4)) ||
         (opt && !range(g.size, opt, 16))) return INVALID;
-    if (rpcn_status() != RPCN_ONLINE) return SIGNED_OUT;
+    if (rpcn_status() != RPCN_ONLINE) {
+        if (op->command == LEAVE_ROOM && context.room && quad(g, p) == context.room) {
+            end_room();
+            p2p_reset();
+            memset(members_cache, 0, sizeof(members_cache));
+        }
+        return SIGNED_OUT;
+    }
     uint32_t callback = opt ? word(g, opt) : context.request_callback;
     if (!callback) return INVALID;
     Request* req = free_request();
@@ -973,6 +986,7 @@ static uint32_t matching_call(const char* name, PPUContext* ctx, Guest g)
         context.discovery = NULL;
         p2p_reset();
         end_room();
+        fprintf(stderr, "[NP2] t=%llu ctx=%u explicit stop\n", GetTickCount64(), context.id);
         context.started = 0;
         context.server_count = 0;
         context.sole_world = 0;
@@ -1083,7 +1097,10 @@ static int room_notification(MatchingEvent* event)
     while (rpcn_room_notification(&type, packet, sizeof(packet), &size)) {
         if (!context.room) continue;
         unsigned prefix = type == 0 ? 0 : 8;
-        if (size < prefix + 4 || read_le(packet + prefix, 4) != size - prefix - 4) continue;
+        if (size < prefix + 4 || read_le(packet + prefix, 4) != size - prefix - 4) {
+            fprintf(stderr, "[NP2] t=%llu invalid notice length type=%u bytes=%zu\n", GetTickCount64(), type, size);
+            continue;
+        }
         ByteView msg = {packet + prefix + 4, size - prefix - 4};
         if (type > 4 || (prefix && read_le(packet, 8) != context.room)) continue;
         uint64_t room = context.room;
@@ -1097,8 +1114,17 @@ static int room_notification(MatchingEvent* event)
         NoticeTarget target = {.data=data, .type=type};
         int success = api && api->decode_notice(type, room, msg.data, (uint32_t)msg.size,
                                                 store_notice, &target);
-        if (!success || data->error) { clear_request(req); continue; }
-        if (type <= 2) InterlockedExchange(&solo_sortie, 0);
+        if (!success || data->error) {
+            fprintf(stderr, "[NP2] t=%llu invalid notice payload type=%u bytes=%zu\n", GetTickCount64(), type, size);
+            clear_request(req);
+            continue;
+        }
+        if (type <= 2) {
+            fprintf(stderr, "[NP2] t=%llu room=%llu notice=%u cause=%u member=%u\n", GetTickCount64(),
+                    room, type, data->bytes[type == 2 ? 0 : 4],
+                    type == 2 ? 0 : PPU_LH(data->bytes, PPU_LW(data->bytes, 0) + 56));
+            InterlockedExchange(&solo_sortie, 0);
+        }
         uint32_t record = PPU_LW(data->bytes, 0);
         if (type == 0 || type == 4) cache_member(data->bytes, record);
         if (type == 3) {
@@ -1135,7 +1161,13 @@ int game_matching_poll(MatchingEvent* event)
     AcquireSRWLockExclusive(&lock);
     if (context.discovery) finish_discovery(0);
     enum RpcnStatus session = rpcn_status();
-    if (context.started == 1 && (session == RPCN_RECONNECTING || session == RPCN_FAILED)) {
+    // Keep local member lookups and peer events available during the bounded
+    // control reconnect. submit still rejects new RPCN work offline.
+    int lost = session == RPCN_FAILED ||
+        (session == RPCN_RECONNECTING && (!context.room || !p2p_room_live()));
+    if (context.started == 1 && lost) {
+        fprintf(stderr, "[NP2] t=%llu ctx=%u control lost state=%d room=%llu\n",
+                GetTickCount64(), context.id, session, context.room);
         context.started = 0;
         context.server_count = 0;
         context.sole_world = 0;

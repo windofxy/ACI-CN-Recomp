@@ -203,9 +203,24 @@ void p2p_reset(void)
     ReleaseSRWLockExclusive(&guard);
 }
 
-void p2p_stop(void)
+int p2p_room_live(void)
 {
-    AcquireSRWLockExclusive(&guard);
+    int live = 0;
+    AcquireSRWLockShared(&guard);
+    uint64_t now = GetTickCount64();
+    for (unsigned i = 0; i < MAX_PEERS; i++) {
+        Peer* p = &peers[i];
+        if (p->id && p->info.status == 2 && now - p->last_rx < 15000) { live = 1; break; }
+    }
+    ReleaseSRWLockShared(&guard);
+    return live;
+}
+
+static void stop_locked(void)
+{
+    for (unsigned i = 0; i < MAX_PEERS; i++)
+        if (peers[i].id) fprintf(stderr, "[P2P] t=%llu stop member=%u last_rx=%llu\n",
+                                 GetTickCount64(), peers[i].id, peers[i].last_rx);
     reset_room(1);
     for (int i=0; i<CHANNELS; i++) free(channels[i].stream);
     memset(channels, 0, sizeof(channels));
@@ -213,6 +228,12 @@ void p2p_stop(void)
     if (loop_udp != INVALID_SOCKET) closesocket(loop_udp);
     loop_udp = udp = INVALID_SOCKET;
     alternate_port = 0;
+}
+
+void p2p_stop(void)
+{
+    AcquireSRWLockExclusive(&guard);
+    stop_locked();
     ReleaseSRWLockExclusive(&guard);
 }
 
@@ -220,17 +241,31 @@ static void tick(void);
 
 void p2p_start(uintptr_t tcp, uint64_t user, const char* npid)
 {
-    struct sockaddr_in local;
+    struct sockaddr_in local, remote;
     int n = sizeof(local);
     u_long nonblock = 1;
     const char* bind_ip = config_get("RPCN", "BindAddress");
     AcquireSRWLockExclusive(&guard);
-    if (getpeername(tcp, (struct sockaddr*)&server, &n) || server.sin_family != AF_INET ||
+    if (getpeername(tcp, (struct sockaddr*)&remote, &n) || remote.sin_family != AF_INET ||
         getsockname(tcp, (struct sockaddr*)&local, &n) ||
         (bind_ip && inet_pton(AF_INET, bind_ip, &local.sin_addr) != 1)) {
+        stop_locked();
         fprintf(stderr, "[P2P] No valid IPv4 interface.\n");
         goto done;
     }
+    if (udp != INVALID_SOCKET) {
+        if (server.sin_addr.s_addr == remote.sin_addr.s_addr && local_ip == local.sin_addr.s_addr &&
+            !strcmp(self, npid) && !memcmp(registration + 1, &user, 8)) {
+            // Re-register the same mapping without discarding virtual sockets or stream buffers.
+            next_registration = registered = 0;
+            tick();
+            fprintf(stderr, "[P2P] t=%llu reused UDP mapping, room membership unverified.\n", GetTickCount64());
+            goto done;
+        }
+        fprintf(stderr, "[P2P] t=%llu stop reason=endpoint-or-account-changed\n", GetTickCount64());
+        stop_locked();
+    }
+    server = remote;
     server.sin_port = htons(3657);
     local.sin_port = htons(PORT);
     udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -354,6 +389,8 @@ int p2p_event(uint16_t* member, uint32_t* error)
 
 static void disconnected(Peer* p, uint32_t error)
 {
+    fprintf(stderr, "[P2P] t=%llu disconnect member=%u last_rx=%llu error=%08x\n",
+            GetTickCount64(), p->id, p->last_rx, error);
     p->info.status = 0;
     p->error = error;
     if (p->activated) notify(p, 0, error);
@@ -604,6 +641,7 @@ static void incoming(int len, struct sockaddr_in from, uint64_t now)
         fprintf(stderr, "[SIGN] Host received pre-join datagram (%d bytes).\n", len - 6);
         ++r->replies;
     } else {
+        p->last_rx = now;
         if (!p->id && !p->got_probe++) fprintf(stderr, "[SIGN] Search RX %d bytes vport %u -> %u.\n", len-6, src, dst);
         if (p->id && p->got_probe++ < 12) fprintf(stderr,"[P2P] RX %d bytes %u -> %u\n",len-6,src,dst);
     }

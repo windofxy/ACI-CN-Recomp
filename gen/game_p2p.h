@@ -10,6 +10,7 @@ typedef struct {
 
 void p2p_start(uintptr_t tcp, uint64_t user, const char* npid);
 void p2p_stop(void);
+int p2p_room_live(void);
 void p2p_tick(void);
 void p2p_reset(void);
 void p2p_host_room(void);
